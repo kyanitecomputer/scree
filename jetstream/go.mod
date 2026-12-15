@@ -23,6 +23,6 @@ require (
 
 // The fork adds server.RegisterStreamStoreProvider, which upstream does not
 // take. Use a go.work to build against a local checkout instead.
-replace github.com/nats-io/nats-server/v2 => github.com/kyanitecomputer/nats-server/v2 v2.0.0-20261127151409-2a2d571d7581
+replace github.com/nats-io/nats-server/v2 => github.com/kyanitecomputer/nats-server/v2 v2.0.0-20261215214910-0a8c44c14a9c
 
 replace src.kyanite.computer/scree => ../
