@@ -4,6 +4,7 @@
 package scree
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -388,6 +389,74 @@ func TestPowerCut(t *testing.T) {
 				}
 				if !fired {
 					t.Logf("cut at each of %d flash operations", op-1)
+					return
+				}
+			}
+		})
+	}
+}
+
+// formatCut formats a device, which holds a volume if populated, and loses
+// power as cut says. Afterwards the device must hold the old volume intact,
+// a new empty one, or no volume, which Mount reports as ErrNotFormatted and
+// never as corruption. It reports whether the power was cut.
+func formatCut(t *testing.T, populated bool, cut testflash.PowerCut) (fired bool) {
+	t.Helper()
+	flash, dev := testdev.New(t)
+	old := newModel()
+	if populated {
+		if err := Format(dev, FormatOptions{}); err != nil {
+			t.Fatalf("Format() error = %v", err)
+		}
+		store := mountOK(t, dev)
+		for _, o := range randomOps(7, 10) {
+			if call, apply := o.resolve(old); call != nil {
+				if err := call(store); err != nil {
+					t.Fatalf("operation %+v error = %v", o, err)
+				}
+				apply(old)
+			}
+		}
+	}
+	flash.CutPower(cut)
+	err := Format(dev, FormatOptions{})
+	if !flash.Fired() {
+		return false
+	}
+	if err == nil {
+		t.Fatalf("cut %+v: Format() error = nil", cut)
+	}
+	flash.PowerOn()
+
+	store, err := Mount(dev, MountOptions{})
+	switch {
+	case err == nil:
+		if got := dump(t, store); !got.sameContent(old) && !got.sameContent(newModel()) {
+			t.Fatalf("cut %+v: mounted content is neither the old nor an empty volume\ngot:%s", cut, got.describe())
+		}
+		return true
+	case !errors.Is(err, ErrNotFormatted):
+		t.Fatalf("cut %+v: Mount() error = %v, want nil or %v", cut, err, ErrNotFormatted)
+	}
+	if err := Format(dev, FormatOptions{}); err != nil {
+		t.Fatalf("cut %+v: Format() again error = %v", cut, err)
+	}
+	if got := dump(t, mountOK(t, dev)); !got.sameContent(newModel()) {
+		t.Fatalf("cut %+v: a formatted volume is not empty\ngot:%s", cut, got.describe())
+	}
+	return true
+}
+
+func TestFormatPowerCut(t *testing.T) {
+	for _, populated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("populated=%v", populated), func(t *testing.T) {
+			for op := 1; ; op++ {
+				fired := false
+				for _, v := range cutVariants {
+					v.Op = op
+					fired = formatCut(t, populated, v)
+				}
+				if !fired {
 					return
 				}
 			}

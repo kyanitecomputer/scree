@@ -23,7 +23,10 @@ type Store struct {
 	closed     bool
 }
 
-// Format initializes a Scree volume on a block device.
+// Format initializes a Scree volume on a block device, which destroys the
+// volume it held. A power loss during Format leaves either that volume or
+// none: the superblocks go first and come last, and without one Mount
+// reports ErrNotFormatted.
 func Format(dev blkdev.BlockDevice, opts FormatOptions) error {
 	if err := blkdev.Validate(dev); err != nil {
 		return err
@@ -32,28 +35,28 @@ func Format(dev blkdev.BlockDevice, opts FormatOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := writeSuperblock(dev, 0, sb); err != nil {
-		return err
-	}
-	if err := writeSuperblock(dev, 1, sb); err != nil {
-		return err
-	}
-	master := newMasterNode(sb)
-	if err := writeMaster(dev, 2, master); err != nil {
-		return err
-	}
-	if err := writeMaster(dev, 3, master); err != nil {
-		return err
+	for block := range 2 {
+		if err := dev.EraseBlock(block); err != nil {
+			return err
+		}
 	}
 	for block := int(sb.JournalStart); block < int(sb.JournalStart+sb.JournalBlocks); block++ {
 		if err := dev.EraseBlock(block); err != nil {
 			return err
 		}
 	}
-	if err := dev.Sync(); err != nil {
-		return err
+	master := newMasterNode(sb)
+	for block := 2; block < 4; block++ {
+		if err := writeMaster(dev, block, master); err != nil {
+			return err
+		}
 	}
-	return nil
+	for _, block := range []int{1, 0} {
+		if err := programSuperblock(dev, block, sb); err != nil {
+			return err
+		}
+	}
+	return dev.Sync()
 }
 
 // Mount opens an existing Scree volume on a block device. It reports
