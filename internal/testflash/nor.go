@@ -30,6 +30,10 @@ type NOR struct {
 	eraseCounts []uint64
 	failWrites  int
 	tearKeep    int
+	ops         int
+	cut         *PowerCut
+	lost        bool
+	fired       bool
 }
 
 // NewNOR returns an erased in-memory NOR flash simulator.
@@ -59,6 +63,9 @@ func (n *NOR) ReadAt(dst []byte, addr int64) (int, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
+	if n.lost {
+		return 0, ErrPowerLost
+	}
 	if !n.inRange(addr, len(dst)) {
 		return 0, ErrOutOfRange
 	}
@@ -70,6 +77,9 @@ func (n *NOR) ReadAt(dst []byte, addr int64) (int, error) {
 func (n *NOR) WriteAt(src []byte, addr int64) (int, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.lost {
+		return 0, ErrPowerLost
+	}
 	if n.failWrites == 0 && n.tearKeep == 0 {
 		return 0, ErrInjected
 	}
@@ -96,8 +106,15 @@ func (n *NOR) WriteAt(src []byte, addr int64) (int, error) {
 			return 0, ErrNotErased
 		}
 	}
-	for i, b := range src {
-		n.data[start+i] = erased ^ (n.data[start+i] ^ erased | b ^ erased)
+	keep, halfDone, cutErr := n.startOp(len(src))
+	for i, b := range src[:keep] {
+		n.data[start+i] = n.programByte(n.data[start+i], b, 0xff)
+	}
+	if cutErr != nil {
+		if halfDone && keep < len(src) {
+			n.data[start+keep] = n.programByte(n.data[start+keep], src[keep], tornMask)
+		}
+		return 0, cutErr
 	}
 	if torn {
 		return 0, ErrInjected
@@ -146,6 +163,9 @@ func (n *NOR) EraseBlock(addr int64) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
+	if n.lost {
+		return ErrPowerLost
+	}
 	if addr < 0 || addr >= int64(len(n.data)) {
 		return ErrOutOfRange
 	}
@@ -154,9 +174,16 @@ func (n *NOR) EraseBlock(addr int64) error {
 	}
 	block := int(addr) / n.geometry.EraseBlockSize
 	start := block * n.geometry.EraseBlockSize
-	end := start + n.geometry.EraseBlockSize
-	for i := start; i < end; i++ {
-		n.data[i] = n.geometry.EraseValue
+	keep, halfDone, cutErr := n.startOp(n.geometry.EraseBlockSize)
+	erased := n.geometry.EraseValue
+	for i := start; i < start+keep; i++ {
+		n.data[i] = erased
+	}
+	if cutErr != nil {
+		if halfDone && keep < n.geometry.EraseBlockSize {
+			n.data[start+keep] = n.data[start+keep]&^tornMask | erased&tornMask
+		}
+		return cutErr
 	}
 	n.eraseCounts[block]++
 	return nil

@@ -150,3 +150,119 @@ func TestNORProgramsAwayFromEraseValue(t *testing.T) {
 		t.Fatalf("ReadAt()[0] = %#x, want 0xff", got[0])
 	}
 }
+
+func TestPowerCutProgram(t *testing.T) {
+	tests := []struct {
+		name    string
+		cut     PowerCut
+		wantErr error
+		// wantKept is how many leading bytes read 0x00, wantNext the
+		// value of the byte after them.
+		wantKept int
+		wantNext byte
+	}{
+		{name: "nothing", cut: PowerCut{Op: 1, Keep: 0}, wantErr: ErrPowerLost, wantKept: 0, wantNext: 0xff},
+		{name: "prefix", cut: PowerCut{Op: 1, Keep: 100}, wantErr: ErrPowerLost, wantKept: 100, wantNext: 0xff},
+		{name: "half a byte", cut: PowerCut{Op: 1, Keep: 100, Torn: true}, wantErr: ErrPowerLost, wantKept: 100, wantNext: 0xf0},
+		{name: "all", cut: PowerCut{Op: 1, Keep: 256}, wantErr: ErrPowerLost, wantKept: 256},
+		{name: "keep wraps", cut: PowerCut{Op: 1, Keep: 257 + 5}, wantErr: ErrPowerLost, wantKept: 5, wantNext: 0xff},
+		{name: "transient", cut: PowerCut{Op: 1, Keep: 3, Transient: true}, wantErr: ErrInjected, wantKept: 3, wantNext: 0xff},
+		{name: "later operation", cut: PowerCut{Op: 2, Keep: 3}, wantKept: 256},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nor, err := NewNOR(testGeometry())
+			if err != nil {
+				t.Fatalf("NewNOR() error = %v", err)
+			}
+			nor.CutPower(tt.cut)
+			_, err = nor.WriteAt(make([]byte, 256), 0)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("WriteAt() error = %v, want %v", err, tt.wantErr)
+			}
+			nor.PowerOn()
+			got := make([]byte, 257)
+			if _, err := nor.ReadAt(got, 0); err != nil {
+				t.Fatalf("ReadAt() error = %v", err)
+			}
+			for i, b := range got[:tt.wantKept] {
+				if b != 0x00 {
+					t.Fatalf("byte %d = %#x, want 0x00", i, b)
+				}
+			}
+			if tt.wantKept < 256 && got[tt.wantKept] != tt.wantNext {
+				t.Fatalf("byte %d = %#x, want %#x", tt.wantKept, got[tt.wantKept], tt.wantNext)
+			}
+		})
+	}
+}
+
+func TestPowerCutErase(t *testing.T) {
+	tests := []struct {
+		name string
+		cut  PowerCut
+		// wantErased is how many leading bytes read 0xff, wantNext the
+		// value of the byte after them. The block held 0x00 before.
+		wantErased int
+		wantNext   byte
+	}{
+		{name: "nothing", cut: PowerCut{Op: 2, Keep: 0}, wantErased: 0, wantNext: 0x00},
+		{name: "prefix", cut: PowerCut{Op: 2, Keep: 100}, wantErased: 100, wantNext: 0x00},
+		{name: "half a byte", cut: PowerCut{Op: 2, Keep: 100, Torn: true}, wantErased: 100, wantNext: 0x0f},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nor, err := NewNOR(testGeometry())
+			if err != nil {
+				t.Fatalf("NewNOR() error = %v", err)
+			}
+			nor.CutPower(tt.cut)
+			if _, err := nor.WriteAt(make([]byte, 256), 0); err != nil {
+				t.Fatalf("WriteAt() error = %v", err)
+			}
+			if err := nor.EraseBlock(0); !errors.Is(err, ErrPowerLost) {
+				t.Fatalf("EraseBlock() error = %v, want %v", err, ErrPowerLost)
+			}
+			nor.PowerOn()
+			got := make([]byte, 256)
+			if _, err := nor.ReadAt(got, 0); err != nil {
+				t.Fatalf("ReadAt() error = %v", err)
+			}
+			for i, b := range got[:tt.wantErased] {
+				if b != 0xff {
+					t.Fatalf("byte %d = %#x, want 0xff", i, b)
+				}
+			}
+			if got[tt.wantErased] != tt.wantNext {
+				t.Fatalf("byte %d = %#x, want %#x", tt.wantErased, got[tt.wantErased], tt.wantNext)
+			}
+		})
+	}
+}
+
+func TestPowerLostUntilPowerOn(t *testing.T) {
+	nor, err := NewNOR(testGeometry())
+	if err != nil {
+		t.Fatalf("NewNOR() error = %v", err)
+	}
+	nor.CutPower(PowerCut{Op: 1})
+	if err := nor.EraseBlock(0); !errors.Is(err, ErrPowerLost) {
+		t.Fatalf("EraseBlock() error = %v, want %v", err, ErrPowerLost)
+	}
+	if !nor.PowerLost() || !nor.Fired() {
+		t.Fatalf("PowerLost() = %v, Fired() = %v, want true, true", nor.PowerLost(), nor.Fired())
+	}
+	if _, err := nor.ReadAt(make([]byte, 1), 0); !errors.Is(err, ErrPowerLost) {
+		t.Fatalf("ReadAt() error = %v, want %v", err, ErrPowerLost)
+	}
+	if _, err := nor.WriteAt(make([]byte, 256), 0); !errors.Is(err, ErrPowerLost) {
+		t.Fatalf("WriteAt() error = %v, want %v", err, ErrPowerLost)
+	}
+	nor.PowerOn()
+	if err := nor.EraseBlock(0); err != nil {
+		t.Fatalf("EraseBlock() after PowerOn error = %v", err)
+	}
+	if got := nor.Ops(); got != 2 {
+		t.Fatalf("Ops() = %d, want 2", got)
+	}
+}
