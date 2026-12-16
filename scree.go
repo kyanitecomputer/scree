@@ -56,7 +56,9 @@ func Format(dev blkdev.BlockDevice, opts FormatOptions) error {
 	return nil
 }
 
-// Mount opens an existing Scree volume on a block device.
+// Mount opens an existing Scree volume on a block device. It reports
+// ErrNotFormatted for a device without one and ErrCorrupt for a volume it
+// cannot read, and never writes to the device.
 func Mount(dev blkdev.BlockDevice, opts MountOptions) (*Store, error) {
 	if err := blkdev.Validate(dev); err != nil {
 		return nil, err
