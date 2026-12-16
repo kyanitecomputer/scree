@@ -1,10 +1,12 @@
 package scree
 
 import (
+	"errors"
 	"hash/crc32"
 	"testing"
 
 	"src.kyanite.computer/scree/internal/testdev"
+	"src.kyanite.computer/scree/internal/testflash"
 )
 
 func TestJournalAppendReplay(t *testing.T) {
@@ -108,5 +110,53 @@ func TestJournalCRC(t *testing.T) {
 	}
 	if n := testing.AllocsPerRun(10, func() { journalCRC(buf, length) }); n != 0 {
 		t.Fatalf("journalCRC() allocates %v times", n)
+	}
+}
+
+func TestJournalFailedWrite(t *testing.T) {
+	tests := []struct {
+		name         string
+		keep         int // bytes the failing write programs
+		unreadable   bool
+		wantErr      error
+		wantNextUnit int
+		wantBroken   bool
+	}{
+		{name: "nothing programmed", keep: 0, wantErr: testflash.ErrInjected, wantNextUnit: 1},
+		{name: "torn", keep: 14, wantErr: testflash.ErrInjected, wantNextUnit: 2},
+		{name: "programmed completely", keep: 256, wantNextUnit: 2},
+		{name: "unit unreadable", keep: 14, unreadable: true, wantErr: testflash.ErrInjected, wantNextUnit: 1, wantBroken: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			flash, dev := testdev.New(t)
+			if err := Format(dev, FormatOptions{}); err != nil {
+				t.Fatalf("Format() error = %v", err)
+			}
+			sb, err := mountSuperblock(dev)
+			if err != nil {
+				t.Fatalf("mountSuperblock() error = %v", err)
+			}
+			j := openJournal(dev, sb)
+			if err := j.append(journalEntry{Type: 1, Data: []byte("one")}); err != nil {
+				t.Fatalf("append(one) error = %v", err)
+			}
+			if tt.unreadable {
+				j.dev = failingReadDevice{dev, map[int]bool{journalStart: true}}
+			}
+			flash.CutPower(testflash.PowerCut{Op: 1, Keep: tt.keep, Transient: true})
+			err = j.append(journalEntry{Type: 1, Data: []byte("two")})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("append(two) error = %v, want %v", err, tt.wantErr)
+			}
+			if j.nextUnit != tt.wantNextUnit {
+				t.Fatalf("nextUnit = %d, want %d", j.nextUnit, tt.wantNextUnit)
+			}
+			if tt.wantBroken {
+				if err := j.append(journalEntry{Type: 1, Data: []byte("three")}); !errors.Is(err, tt.wantErr) {
+					t.Fatalf("append(three) error = %v, want %v", err, tt.wantErr)
+				}
+			}
+		})
 	}
 }
