@@ -1,7 +1,9 @@
 package scree
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 
@@ -24,6 +26,9 @@ type journal struct {
 	blocks    int
 	writeUnit int
 	nextUnit  int
+	// broken is the error of a write after which the state of its unit
+	// could not be read. The journal refuses appends from then on.
+	broken error
 }
 
 // recordType identifies the kind of a journal record. The values are part of
@@ -59,6 +64,9 @@ func openJournal(dev blkdev.BlockDevice, sb superblock) *journal {
 }
 
 func (j *journal) append(entry journalEntry) error {
+	if j.broken != nil {
+		return j.broken
+	}
 	if len(entry.Data) > j.writeUnit-journalOffsetData {
 		return fmt.Errorf("%w: record of %d bytes exceeds the journal unit", ErrInvalidArgument, len(entry.Data))
 	}
@@ -73,10 +81,34 @@ func (j *journal) append(entry journalEntry) error {
 	copy(buf[journalOffsetData:], entry.Data)
 	binary.LittleEndian.PutUint32(buf[journalOffsetCRC:], journalCRC(buf, len(entry.Data)))
 	block, off := j.location(j.nextUnit)
-	// A failed write may have programmed part of the unit, which cannot be
-	// programmed again before the block is erased.
+	if err := j.dev.WriteAt(block, off, buf); err != nil {
+		return j.afterFailedWrite(block, off, buf, err)
+	}
 	j.nextUnit++
-	return j.dev.WriteAt(block, off, buf)
+	return nil
+}
+
+// afterFailedWrite decides what a failed write of buf left in its unit. A
+// unit that is still erased is used again, as replay stops at the first
+// erased unit and would lose the records after a gap. A unit programmed in
+// part is skipped, as it cannot be programmed again before the block is
+// erased. A unit that holds buf after all counts as written.
+func (j *journal) afterFailedWrite(block, off int, buf []byte, err error) error {
+	got := make([]byte, len(buf))
+	if readErr := j.dev.ReadAt(block, off, got); readErr != nil {
+		j.broken = errors.Join(err, readErr)
+		return j.broken
+	}
+	switch {
+	case isErased(got, j.dev.EraseValue()):
+		return err
+	case bytes.Equal(got, buf):
+		j.nextUnit++
+		return nil
+	default:
+		j.nextUnit++
+		return err
+	}
 }
 
 // replay reads the journal up to its first erased unit, where the next
