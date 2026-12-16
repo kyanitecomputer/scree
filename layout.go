@@ -12,7 +12,7 @@ import (
 
 const (
 	superMagic        = "SCREE\x00\x01\x00"
-	superVersion      = uint32(1)
+	superVersion      = uint32(2)
 	minBlockCount     = 8
 	defaultJournalLEB = 4
 
@@ -47,6 +47,12 @@ type superblock struct {
 	Flags         uint32
 }
 
+// regionBlocks returns the size of a journal region: the journal area holds
+// two, and a block that does not fit in both goes unused.
+func (sb superblock) regionBlocks() int {
+	return int(sb.JournalBlocks) / 2
+}
+
 // unitSize returns the size superblocks, master nodes and journal records are
 // written in: the smallest multiple of the write size that holds a superblock.
 func unitSize(writeSize int) int {
@@ -72,7 +78,7 @@ func newSuperblock(dev blkdev.BlockDevice, opts FormatOptions) (superblock, erro
 	if journalBlocks == 0 {
 		journalBlocks = defaultJournalLEB
 	}
-	if journalBlocks < 1 || journalBlocks > dev.BlockCount()-journalStart {
+	if journalBlocks < 2 || journalBlocks > dev.BlockCount()-journalStart {
 		return superblock{}, ErrUnsupportedFormat
 	}
 	var flags uint32
@@ -140,7 +146,7 @@ func readSuperblock(dev blkdev.BlockDevice, block int) (superblock, error) {
 	if uint64(sb.BlockSize) != uint64(dev.BlockSize()) || uint64(sb.BlockCount) != uint64(dev.BlockCount()) || uint64(sb.WriteSize) != uint64(dev.WriteSize()) {
 		return superblock{}, ErrUnsupportedFormat
 	}
-	if sb.JournalStart < journalStart || sb.JournalBlocks < 1 || uint64(sb.JournalStart)+uint64(sb.JournalBlocks) > uint64(sb.BlockCount) {
+	if sb.JournalStart < journalStart || sb.JournalBlocks < 2 || uint64(sb.JournalStart)+uint64(sb.JournalBlocks) > uint64(sb.BlockCount) {
 		return superblock{}, ErrCorrupt
 	}
 	return sb, nil

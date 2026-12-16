@@ -34,3 +34,7 @@ var (
 	// an empty name or a record too large for a journal unit.
 	ErrInvalidArgument = errors.New("scree: invalid argument")
 )
+
+// errUnverified marks a failed write whose outcome could not be read back, so
+// the store cannot tell what the device holds.
+var errUnverified = errors.New("scree: outcome of a failed write unknown")

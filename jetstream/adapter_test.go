@@ -86,7 +86,7 @@ func TestStreamStoreConcurrentUse(t *testing.T) {
 func newTestStreamStore(t *testing.T) *streamStore {
 	t.Helper()
 	dev := newTestDevice(t)
-	if err := scree.Format(dev, scree.FormatOptions{}); err != nil {
+	if err := scree.Format(dev, scree.FormatOptions{JournalBlocks: 12}); err != nil {
 		t.Fatalf("scree.Format() error = %v", err)
 	}
 	store, err := scree.Mount(dev, scree.MountOptions{})

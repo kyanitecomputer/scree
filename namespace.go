@@ -37,7 +37,7 @@ func (s *Store) CreateNamespace(name string) (NamespaceID, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := s.journal.append(journalEntry{Type: recordNamespaceCreate, Data: data}); err != nil {
+	if err := s.appendRecord(recordNamespaceCreate, data); err != nil {
 		return 0, err
 	}
 	s.applyNamespaceCreate(id, name)
@@ -85,7 +85,7 @@ func (s *Store) DeleteNamespace(id NamespaceID) error {
 	}
 	data := make([]byte, 8)
 	binary.LittleEndian.PutUint64(data, uint64(id))
-	if err := s.journal.append(journalEntry{Type: recordNamespaceDelete, Data: data}); err != nil {
+	if err := s.appendRecord(recordNamespaceDelete, data); err != nil {
 		return err
 	}
 	s.applyNamespaceDelete(id)

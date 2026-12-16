@@ -203,7 +203,7 @@ func TestBlockSmallerThanUnit(t *testing.T) {
 }
 
 func TestFormatRejectsJournalLargerThanDevice(t *testing.T) {
-	for _, blocks := range []int{-1, 13, math.MaxInt} {
+	for _, blocks := range []int{-1, 1, 13, math.MaxInt} {
 		if err := Format(newDevice(t), FormatOptions{JournalBlocks: blocks}); !errors.Is(err, ErrUnsupportedFormat) {
 			t.Fatalf("Format(JournalBlocks %d) error = %v, want %v", blocks, err, ErrUnsupportedFormat)
 		}

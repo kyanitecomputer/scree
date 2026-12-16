@@ -45,6 +45,7 @@ const (
 	recordNamespacePurge     recordType = 7
 	recordNamespacePurgeUpTo recordType = 8
 	recordSetLastSequence    recordType = 9
+	recordNextNamespace      recordType = 10
 )
 
 type journalEntry struct {
@@ -52,23 +53,35 @@ type journalEntry struct {
 	Data []byte
 }
 
-// openJournal returns the journal of sb. It appends only after replay found
-// the end of the journal.
-func openJournal(dev blkdev.BlockDevice, sb superblock) *journal {
+// openJournal returns the journal in one of the two regions of sb. It
+// appends only after replay found the end of the journal, or erase cleared
+// the region.
+func openJournal(dev blkdev.BlockDevice, sb superblock, region int) *journal {
 	return &journal{
 		dev:       dev,
-		start:     int(sb.JournalStart),
-		blocks:    int(sb.JournalBlocks),
+		start:     int(sb.JournalStart) + region*sb.regionBlocks(),
+		blocks:    sb.regionBlocks(),
 		writeUnit: unitSize(dev.WriteSize()),
 	}
+}
+
+// erase erases the region, which empties the journal.
+func (j *journal) erase() error {
+	for block := j.start; block < j.start+j.blocks; block++ {
+		if err := j.dev.EraseBlock(block); err != nil {
+			return err
+		}
+	}
+	j.nextUnit = 0
+	return nil
 }
 
 func (j *journal) append(entry journalEntry) error {
 	if j.broken != nil {
 		return j.broken
 	}
-	if len(entry.Data) > j.writeUnit-journalOffsetData {
-		return fmt.Errorf("%w: record of %d bytes exceeds the journal unit", ErrInvalidArgument, len(entry.Data))
+	if err := j.check(entry); err != nil {
+		return err
 	}
 	if j.nextUnit >= j.capacityUnits() {
 		return ErrNoSpace
@@ -86,6 +99,19 @@ func (j *journal) append(entry journalEntry) error {
 	}
 	j.nextUnit++
 	return nil
+}
+
+// check returns ErrInvalidArgument for a record that does not fit in a unit.
+func (j *journal) check(entry journalEntry) error {
+	if len(entry.Data) > j.writeUnit-journalOffsetData {
+		return fmt.Errorf("%w: record of %d bytes exceeds the journal unit", ErrInvalidArgument, len(entry.Data))
+	}
+	return nil
+}
+
+// freeUnits returns how many units the journal has left to append to.
+func (j *journal) freeUnits() int {
+	return j.capacityUnits() - j.nextUnit
 }
 
 // afterFailedWrite decides what a failed write of buf left in its unit. A

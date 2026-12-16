@@ -23,14 +23,14 @@ func (s *Store) Verify(opts VerifyOptions) error {
 	if err != nil {
 		return err
 	}
-	master, err := mountMaster(s.dev)
+	master, slot, err := mountMaster(s.dev)
 	if err != nil {
 		return err
 	}
 	if err := validateMaster(sb, master); err != nil {
 		return err
 	}
-	scratch := newStore(s.dev, sb, master)
+	scratch := newStore(s.dev, sb, master, slot)
 	entries, bad, err := scratch.journal.replay()
 	if err != nil {
 		return err

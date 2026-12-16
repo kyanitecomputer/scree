@@ -9,8 +9,11 @@
 > is 40 bytes with the magic `"SCREE\x00\x01\x00"` and a CRC32 instead of an
 > HMAC, its only flag is authentication in bit 0, which `Format` and `Mount`
 > refuse until authentication is implemented, and entries live in the journal
-> and in memory, without an index or garbage collection. `layout.go`,
-> `master.go` and `journal.go` define the format it writes.
+> and in memory, without an index. The journal area is two regions, one of
+> which is live; the master node names it, and compaction (`compact.go`)
+> writes the live state into the other and switches by writing the master
+> node. `layout.go`, `master.go` and `journal.go` define the format it
+> writes.
 
 ---
 

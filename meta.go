@@ -27,7 +27,7 @@ func (s *Store) PutMeta(ns NamespaceID, key string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := s.journal.append(journalEntry{Type: recordMetaPut, Data: record}); err != nil {
+	if err := s.appendRecord(recordMetaPut, record); err != nil {
 		return err
 	}
 	s.applyMetaPut(ns, key, data)
@@ -88,7 +88,7 @@ func (s *Store) DeleteMeta(ns NamespaceID, key string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.journal.append(journalEntry{Type: recordMetaDelete, Data: record}); err != nil {
+	if err := s.appendRecord(recordMetaDelete, record); err != nil {
 		return err
 	}
 	if s.meta[ns] != nil {

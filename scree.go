@@ -13,6 +13,7 @@ type Store struct {
 	dev        blkdev.BlockDevice
 	super      superblock
 	master     masterNode
+	masterSlot int
 	journal    *journal
 	namespaces map[NamespaceID]string
 	nsByName   map[string]NamespaceID
@@ -46,7 +47,7 @@ func Format(dev blkdev.BlockDevice, opts FormatOptions) error {
 		}
 	}
 	master := newMasterNode(sb)
-	for block := 2; block < 4; block++ {
+	for _, block := range []int{masterBlockA, masterBlockB} {
 		if err := writeMaster(dev, block, master); err != nil {
 			return err
 		}
@@ -73,7 +74,7 @@ func Mount(dev blkdev.BlockDevice, opts MountOptions) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	master, err := mountMaster(dev)
+	master, slot, err := mountMaster(dev)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +84,7 @@ func Mount(dev blkdev.BlockDevice, opts MountOptions) (*Store, error) {
 	if sb.Flags&superFlagAuth != 0 {
 		return nil, fmt.Errorf("%w: authenticated volumes are not implemented", ErrUnsupportedFormat)
 	}
-	store := newStore(dev, sb, master)
+	store := newStore(dev, sb, master, slot)
 	store.readOnly = opts.ReadOnly
 	if err := store.replayEntries(); err != nil {
 		return nil, err
@@ -91,12 +92,13 @@ func Mount(dev blkdev.BlockDevice, opts MountOptions) (*Store, error) {
 	return store, nil
 }
 
-func newStore(dev blkdev.BlockDevice, sb superblock, master masterNode) *Store {
+func newStore(dev blkdev.BlockDevice, sb superblock, master masterNode, slot int) *Store {
 	return &Store{
 		dev:        dev,
 		super:      sb,
 		master:     master,
-		journal:    openJournal(dev, sb),
+		masterSlot: slot,
+		journal:    openJournal(dev, sb, int(master.Region)),
 		namespaces: make(map[NamespaceID]string),
 		nsByName:   make(map[string]NamespaceID),
 		nextNS:     1,

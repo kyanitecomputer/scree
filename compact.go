@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright (c) The Kyanite Authors
+
+package scree
+
+import (
+	"encoding/binary"
+	"errors"
+	"maps"
+	"slices"
+)
+
+// appendRecord appends a record to the journal. If the free space is down to
+// what the type of record may not use, it first compacts the journal, which
+// frees the space of everything the live state no longer needs.
+func (s *Store) appendRecord(typ recordType, data []byte) error {
+	record := journalEntry{Type: typ, Data: data}
+	if err := s.journal.check(record); err != nil {
+		return err
+	}
+	reserve := reservedUnits(typ, s.journal.capacityUnits())
+	if s.journal.freeUnits() > reserve {
+		return s.journal.append(record)
+	}
+	if err := s.compact(reserve); err != nil {
+		return err
+	}
+	return s.journal.append(record)
+}
+
+// reservedUnits returns how many units of a journal of capacity units a
+// record of type typ may not take. A record that removes data may take any,
+// so that a full store can always free space. One that adds data leaves an
+// eighth, or a store that is nearly full would compact, and erase half the
+// flash, for every record.
+func reservedUnits(typ recordType, capacity int) int {
+	switch typ {
+	case recordEntryRemove, recordNamespaceDelete, recordMetaDelete, recordNamespacePurge,
+		recordNamespacePurgeUpTo, recordSetLastSequence:
+		return 0
+	}
+	return max(1, capacity/8)
+}
+
+// compact moves the live state into the other journal region and makes that
+// the journal, with reserve units and one more free. The old region stays
+// valid until the master node commit, so a power loss or failure at any step
+// leaves the journal as it was.
+func (s *Store) compact(reserve int) error {
+	if s.journal.broken != nil {
+		return s.journal.broken
+	}
+	records, err := s.snapshot()
+	if err != nil {
+		return err
+	}
+	if len(records)+reserve+1 > s.journal.capacityUnits() {
+		return ErrNoSpace
+	}
+	next := openJournal(s.dev, s.super, 1-int(s.master.Region))
+	if err := next.erase(); err != nil {
+		return err
+	}
+	for _, record := range records {
+		if err := next.append(record); err != nil {
+			return err
+		}
+	}
+	if err := s.dev.Sync(); err != nil {
+		return err
+	}
+	master := s.master
+	master.Sequence++
+	master.Region = 1 - master.Region
+	slot, err := commitMaster(s.dev, s.masterSlot, master)
+	if err != nil {
+		if errors.Is(err, errUnverified) {
+			s.journal.broken = err
+		}
+		return err
+	}
+	s.journal, s.master, s.masterSlot = next, master, slot
+	return nil
+}
+
+// snapshot returns the records that rebuild the live state: the namespaces,
+// each followed by its metadata and entries, and what is needed to go on
+// numbering namespaces and entries where the store left off.
+func (s *Store) snapshot() ([]journalEntry, error) {
+	var records []journalEntry
+	ids := slices.Sorted(maps.Keys(s.namespaces))
+	for _, id := range ids {
+		data, err := encodeNamespaceRecord(id, s.namespaces[id])
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, journalEntry{Type: recordNamespaceCreate, Data: data})
+	}
+	var highest NamespaceID
+	if len(ids) > 0 {
+		highest = ids[len(ids)-1]
+	}
+	if s.nextNS > highest+1 {
+		data := binary.LittleEndian.AppendUint64(nil, uint64(s.nextNS))
+		records = append(records, journalEntry{Type: recordNextNamespace, Data: data})
+	}
+	for _, id := range ids {
+		namespaceRecords, err := s.snapshotNamespace(id)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, namespaceRecords...)
+	}
+	return records, nil
+}
+
+// snapshotNamespace returns the records of the metadata and entries of a
+// namespace, and of the last sequence if it is past the last entry.
+func (s *Store) snapshotNamespace(id NamespaceID) ([]journalEntry, error) {
+	var records []journalEntry
+	for _, key := range slices.Sorted(maps.Keys(s.meta[id])) {
+		data, err := encodeMetaRecord(id, key, s.meta[id][key])
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, journalEntry{Type: recordMetaPut, Data: data})
+	}
+	log := s.logs[id]
+	var last uint64
+	for entry := range log.ascending() {
+		data, err := encodeEntryRecord(entryRecord{Namespace: id, StoredEntry: entry})
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, journalEntry{Type: recordEntry, Data: data})
+		last = entry.Sequence
+	}
+	if log.lastSeq() > last {
+		data := encodeNamespaceSequence(id, log.lastSeq())
+		records = append(records, journalEntry{Type: recordSetLastSequence, Data: data})
+	}
+	return records, nil
+}

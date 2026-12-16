@@ -113,7 +113,7 @@ func TestPurgeKeepsSequence(t *testing.T) {
 }
 
 func TestPurgeUpToWritesOneRecord(t *testing.T) {
-	dev := newFormattedDevice(t, FormatOptions{JournalBlocks: 1})
+	dev := newFormattedDevice(t, FormatOptions{JournalBlocks: 2})
 	store, err := Mount(dev, MountOptions{})
 	if err != nil {
 		t.Fatalf("Mount() error = %v", err)
