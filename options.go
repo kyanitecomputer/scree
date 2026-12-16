@@ -14,7 +14,9 @@ const (
 
 // FormatOptions configures a newly formatted Scree volume.
 type FormatOptions struct {
-	// JournalBlocks reserves logical erase blocks for the write-ahead journal.
+	// JournalBlocks reserves logical erase blocks for the journal, which is
+	// kept in two regions of half as many blocks each. It must be at least
+	// 2, and 0 selects the default.
 	JournalBlocks int
 
 	// EnableAuth asks for authenticated metadata. It is not implemented

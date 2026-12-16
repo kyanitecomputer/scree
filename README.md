@@ -8,10 +8,12 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
 
 ## Current capabilities
 
-- Formats and mounts a Scree volume on a logical block device.
+- Formats and mounts a Scree volume on a logical block device. `Mount` never formats: it reports `ErrNotFormatted` for blank flash and `ErrCorrupt` for a volume it cannot read, and the caller decides whether to call `Format`.
 - Stores redundant superblocks and master nodes, with fallback when the primary copy is unreadable.
 - Uses an append-only journal with CRC-protected records.
 - Replays journal state after remount, including after an interrupted append: previous entries remain readable, and appends continue past the torn unit.
+- Compacts the journal when it is full: the live state is written into the second of two journal regions and the master node switches to it, so a power loss at any step leaves the old journal. A write that adds data leaves an eighth of the journal free, so that removing data still works on a full store.
+- Survives power loss at any program or erase step, also during `Format`: the power-cut tests cut every flash operation of a scenario at several points and check the remounted content against a model.
 - Supports NOR flash through `blkdev.NewNOR` and the `driver.NORFlash` interface.
 - Provides an in-memory NOR flash implementation for tests under `internal/testflash`.
 - Manages named namespaces:
@@ -37,9 +39,10 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
 
 ## Not yet complete
 
-- Free-space accounting is static after format; journal compaction and block reclamation are not implemented.
+- Free-space accounting is static after format. Compaction erases a whole journal region in one call, which takes seconds on a large region of NOR flash.
+- The on-flash format is not stable until a tagged release. Volumes written by an older layout, such as the single journal region, are refused with `ErrUnsupportedFormat` and must be formatted again.
 - Entries currently live in the journal and are rebuilt into memory on mount.
-- Journal capacity is finite; writes return `ErrNoSpace` when reserved journal units are exhausted.
+- The live state, with the space kept free, must fit in half of the journal area; writes return `ErrNoSpace` when it does not.
 - Authentication is not implemented yet: `Format` refuses `EnableAuth`, and `Mount` refuses volumes flagged as authenticated.
 - NAND support is defined at the driver interface level but does not have a block-device adapter yet.
 - The JetStream adapter is partial: it does not enforce stream limits (messages, bytes, age, per subject) or discard policies, consumer state stays in memory, the sourcing state of messages is not tracked, snapshots fail, encoded stream state and utilization are not reported, and subject queries walk the stream's entries. Each stream mounts its own device.

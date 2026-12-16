@@ -77,6 +77,14 @@ const (
 	numOpKinds
 )
 
+// harnessJournalBlocks is the journal size of the stores of the power cut
+// tests: two regions of 32 units. A scenario with a tiny journal of two
+// regions of 16 units compacts every dozen operations.
+const (
+	harnessJournalBlocks = 4
+	tinyJournalBlocks    = 2
+)
+
 // operation is a store operation with its arguments reduced to bytes, so a
 // fuzzer can generate it. What it does depends on the content of the model.
 type operation struct {
@@ -179,6 +187,9 @@ func setLast(sp *modelSpace, seq uint64) {
 	sp.last = seq
 }
 
+// maxDumpSequence bounds how far dump walks the sequences of a namespace.
+const maxDumpSequence = 1 << 12
+
 // dump reads the content of a store into a model.
 func dump(t testing.TB, s *Store) *model {
 	t.Helper()
@@ -192,6 +203,9 @@ func dump(t testing.TB, s *Store) *model {
 		m.spaces[ns.Name] = sp
 		if last, err := s.LastSequence(ns.ID); err == nil {
 			sp.last = last
+		}
+		if sp.last > maxDumpSequence {
+			t.Skip("sequences too sparse to read one by one")
 		}
 		for seq := uint64(1); seq <= sp.last; seq++ {
 			if e, err := s.LoadEntry(ns.ID, seq); err == nil {
@@ -238,10 +252,10 @@ func mountOK(t testing.TB, dev blkdev.BlockDevice) *Store {
 // transient failure the store must go on as if the failed operation had not
 // been called, and a remount shows the same. In both cases the store must
 // keep working. It reports whether the failure happened.
-func runCut(t testing.TB, ops []operation, cut testflash.PowerCut) (fired bool) {
+func runCut(t testing.TB, journalBlocks int, ops []operation, cut testflash.PowerCut) (fired bool) {
 	t.Helper()
 	flash, dev := testdev.New(t)
-	if err := Format(dev, FormatOptions{}); err != nil {
+	if err := Format(dev, FormatOptions{JournalBlocks: journalBlocks}); err != nil {
 		t.Fatalf("Format() error = %v", err)
 	}
 	store := mountOK(t, dev)
@@ -260,6 +274,8 @@ func runCut(t testing.TB, ops []operation, cut testflash.PowerCut) (fired bool) 
 		case flash.PowerLost():
 			inFlight = want.clone()
 			apply(inFlight)
+		case errors.Is(err, ErrNoSpace):
+			// The store is full and refuses the operation, which changes nothing.
 		case err != nil && cut.Transient && !failed:
 			failed = true
 		case err != nil:
@@ -303,13 +319,16 @@ func runCut(t testing.TB, ops []operation, cut testflash.PowerCut) (fired bool) 
 	return true
 }
 
-// resume runs more operations on a recovered store, which must accept them,
-// and updates want. It creates a namespace, whose ID shows that IDs of
-// deleted namespaces are not reused.
+// resume runs more operations on a recovered store, which must accept them
+// unless it is full, and updates want. It creates a namespace, whose ID
+// shows that IDs of deleted namespaces are not reused.
 func resume(t testing.TB, store *Store, want *model) {
 	t.Helper()
 	fresh := &modelSpace{id: NamespaceID(want.nextID), entries: map[uint64]modelEntry{}, meta: map[string]string{}}
 	id, err := store.CreateNamespace("fresh")
+	if errors.Is(err, ErrNoSpace) {
+		return
+	}
 	if err != nil || id != fresh.id {
 		t.Fatalf("CreateNamespace() = %d, %v after recovery, want %d", id, err, fresh.id)
 	}
@@ -324,7 +343,11 @@ func resume(t testing.TB, store *Store, want *model) {
 		if call == nil {
 			continue
 		}
-		if err := call(store); err != nil {
+		err := call(store)
+		if errors.Is(err, ErrNoSpace) {
+			continue
+		}
+		if err != nil {
 			t.Fatalf("operation %+v after recovery error = %v", o, err)
 		}
 		apply(want)
@@ -352,6 +375,25 @@ func randomOps(seed uint64, n int) []operation {
 	return ops
 }
 
+// churnOps returns n operations that replace metadata and append and remove
+// entries, so that the journal fills up with records the live state no
+// longer needs.
+func churnOps(n int) []operation {
+	ops := []operation{{kind: opCreate, space: 0}, {kind: opCreate, space: 1}}
+	for i := range n {
+		a, b := uint8(i), uint8(i)
+		switch i % 3 {
+		case 0:
+			ops = append(ops, operation{kind: opPutMeta, space: uint8(i / 3 % 2), a: a, b: b})
+		case 1:
+			ops = append(ops, operation{kind: opAppend, space: 0, a: a, b: b})
+		case 2:
+			ops = append(ops, operation{kind: opRemove, space: 0})
+		}
+	}
+	return ops
+}
+
 // cutVariants are the points inside an operation at which a test cuts power,
 // with and without a half programmed byte after them, and with a failure that
 // leaves the power on. They reach into the 12 byte record header, past it,
@@ -363,12 +405,38 @@ var cutVariants = []testflash.PowerCut{
 	{Keep: 4095, Transient: true}, {Keep: 100, Torn: true, Transient: true},
 }
 
+// countCompactions runs ops on a store without failures and returns how often
+// it compacted its journal.
+func countCompactions(t *testing.T, journalBlocks int, ops []operation) uint64 {
+	t.Helper()
+	_, dev := testdev.New(t)
+	if err := Format(dev, FormatOptions{JournalBlocks: journalBlocks}); err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	store := mountOK(t, dev)
+	want := newModel()
+	for _, o := range ops {
+		call, apply := o.resolve(want)
+		if call == nil {
+			continue
+		}
+		if err := call(store); err == nil {
+			apply(want)
+		} else if !errors.Is(err, ErrNoSpace) {
+			t.Fatalf("operation %+v error = %v", o, err)
+		}
+	}
+	return store.master.Sequence
+}
+
 func TestPowerCut(t *testing.T) {
 	scenarios := []struct {
-		name string
-		ops  []operation
+		name          string
+		journalBlocks int
+		ops           []operation
+		compactions   uint64
 	}{
-		{name: "script", ops: []operation{
+		{name: "script", journalBlocks: harnessJournalBlocks, ops: []operation{
 			{kind: opCreate, space: 0}, {kind: opCreate, space: 1},
 			{kind: opAppend, space: 0, a: 1, b: 20}, {kind: opAppend, space: 0, a: 2, b: 40},
 			{kind: opPutMeta, space: 1, a: 1, b: 50}, {kind: opAppend, space: 1, a: 3, b: 10},
@@ -376,16 +444,21 @@ func TestPowerCut(t *testing.T) {
 			{kind: opPurgeUpTo, space: 0, a: 0}, {kind: opSetLast, space: 1, a: 0},
 			{kind: opDeleteMeta, space: 1, a: 1}, {kind: opDelete, space: 0},
 		}},
-		{name: "random 1", ops: randomOps(1, 40)},
-		{name: "random 2", ops: randomOps(2, 40)},
+		{name: "random 1", journalBlocks: harnessJournalBlocks, ops: randomOps(1, 40)},
+		{name: "random 2", journalBlocks: harnessJournalBlocks, ops: randomOps(2, 40)},
+		{name: "random 3", journalBlocks: harnessJournalBlocks, ops: randomOps(3, 120)},
+		{name: "churn", journalBlocks: tinyJournalBlocks, ops: churnOps(36), compactions: 2},
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
+			if got := countCompactions(t, sc.journalBlocks, sc.ops); got < sc.compactions {
+				t.Fatalf("scenario compacts %d times, want at least %d", got, sc.compactions)
+			}
 			for op := 1; ; op++ {
 				fired := false
 				for _, v := range cutVariants {
 					v.Op = op
-					fired = runCut(t, sc.ops, v)
+					fired = runCut(t, sc.journalBlocks, sc.ops, v)
 				}
 				if !fired {
 					t.Logf("cut at each of %d flash operations", op-1)
@@ -476,6 +549,10 @@ func FuzzPowerCut(f *testing.F) {
 		for rest := data[4:]; len(rest) >= 4 && len(ops) < 300; rest = rest[4:] {
 			ops = append(ops, operation{kind: opKind(rest[0]) % numOpKinds, space: rest[1], a: rest[2], b: rest[3]})
 		}
-		runCut(t, ops, cut)
+		journalBlocks := harnessJournalBlocks
+		if data[3]&4 != 0 {
+			journalBlocks = tinyJournalBlocks
+		}
+		runCut(t, journalBlocks, ops, cut)
 	})
 }

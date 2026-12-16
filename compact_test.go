@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright (c) The Kyanite Authors
+
+package scree
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+
+	"src.kyanite.computer/scree/internal/testdev"
+	"src.kyanite.computer/scree/internal/testflash"
+)
+
+// journalUnits is the capacity of the journal of testdev's default volume:
+// two blocks of 16 units.
+const journalUnits = 32
+
+// fillJournal writes metadata until the journal is down to the space that the
+// next write of a record that adds data may not take, so that it compacts.
+func fillJournal(t *testing.T, store *Store, ns NamespaceID) {
+	t.Helper()
+	for i := 0; store.journal.freeUnits() > reservedUnits(recordMetaPut, journalUnits); i++ {
+		if err := store.PutMeta(ns, "key", fmt.Appendf(nil, "value %d", i)); err != nil {
+			t.Fatalf("PutMeta(%d) error = %v", i, err)
+		}
+	}
+}
+
+func TestCompactionReclaimsSpace(t *testing.T) {
+	dev := newFormattedDevice(t, FormatOptions{})
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	const writes = 5 * journalUnits
+	for i := range writes {
+		if err := store.PutMeta(ns, "key", fmt.Appendf(nil, "value %d", i)); err != nil {
+			t.Fatalf("PutMeta(%d) error = %v", i, err)
+		}
+	}
+	if store.master.Sequence == 0 {
+		t.Fatal("master sequence = 0, want the journal compacted")
+	}
+	reopened := mountOK(t, dev)
+	if got, err := reopened.GetMeta(ns, "key"); err != nil || string(got) != fmt.Sprintf("value %d", writes-1) {
+		t.Fatalf("GetMeta() = %q, %v, want the last value", got, err)
+	}
+	if err := reopened.Verify(VerifyOptions{CheckData: true}); err != nil {
+		t.Fatalf("Verify() error = %v", err)
+	}
+}
+
+func TestCompactionKeepsState(t *testing.T) {
+	dev := newFormattedDevice(t, FormatOptions{})
+	store := mountOK(t, dev)
+	emptied := createNamespace(t, store, "emptied")
+	kept := createNamespace(t, store, "kept")
+	gone := createNamespace(t, store, "gone")
+	for _, ns := range []NamespaceID{emptied, kept} {
+		for i := range 4 {
+			if _, err := store.Append(ns, &Entry{Subject: fmt.Sprintf("s%d", i), Payload: []byte{byte(i)}, Timestamp: 1}); err != nil {
+				t.Fatalf("Append() error = %v", err)
+			}
+		}
+	}
+	if err := store.PutMeta(kept, "k", []byte("v")); err != nil {
+		t.Fatalf("PutMeta() error = %v", err)
+	}
+	if err := store.RemoveEntry(kept, 2); err != nil {
+		t.Fatalf("RemoveEntry() error = %v", err)
+	}
+	if _, err := store.Purge(emptied); err != nil {
+		t.Fatalf("Purge() error = %v", err)
+	}
+	if err := store.DeleteNamespace(gone); err != nil {
+		t.Fatalf("DeleteNamespace() error = %v", err)
+	}
+	if err := store.compact(1); err != nil {
+		t.Fatalf("compact() error = %v", err)
+	}
+
+	reopened := mountOK(t, dev)
+	if got, want := dump(t, reopened), dump(t, store); !got.sameContent(want) {
+		t.Fatalf("content after compaction differs\ngot:%s\nwant:%s", got.describe(), want.describe())
+	}
+	if seq, err := reopened.Append(emptied, &Entry{Subject: "x", Timestamp: 1}); err != nil || seq != 5 {
+		t.Fatalf("Append() to the emptied namespace = %d, %v, want 5, nil", seq, err)
+	}
+	if id, err := reopened.CreateNamespace("new"); err != nil || id != 4 {
+		t.Fatalf("CreateNamespace() = %d, %v, want 4: the ID of a deleted namespace must not be reused", id, err)
+	}
+}
+
+func TestCompactionNoSpace(t *testing.T) {
+	dev := newFormattedDevice(t, FormatOptions{})
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "full")
+	var appended int
+	for {
+		_, err := store.Append(ns, &Entry{Subject: "s", Timestamp: 1})
+		if errors.Is(err, ErrNoSpace) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Append(%d) error = %v", appended, err)
+		}
+		appended++
+	}
+	// The namespace takes a unit and the entries all but an eighth.
+	if want := journalUnits - 1 - journalUnits/8; appended != want {
+		t.Fatalf("Append() stored %d entries before it ran out of space, want %d", appended, want)
+	}
+
+	// Removing data works when adding does not, and makes room to add.
+	if err := store.RemoveEntry(ns, 1); err != nil {
+		t.Fatalf("RemoveEntry() on a full store error = %v", err)
+	}
+	if _, err := store.Append(ns, &Entry{Subject: "s", Timestamp: 1}); err != nil {
+		t.Fatalf("Append() after a removal error = %v", err)
+	}
+	if _, err := store.Append(ns, &Entry{Subject: "s", Timestamp: 1}); !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("Append() on a full store error = %v, want %v", err, ErrNoSpace)
+	}
+	if got, want := dump(t, mountOK(t, dev)), dump(t, store); !got.sameContent(want) {
+		t.Fatalf("remounted content differs\ngot:%s\nwant:%s", got.describe(), want.describe())
+	}
+}
+
+func TestReservedUnits(t *testing.T) {
+	tests := []struct {
+		name     string
+		typ      recordType
+		capacity int
+		want     int
+	}{
+		{name: "entry", typ: recordEntry, capacity: 64, want: 8},
+		{name: "small journal", typ: recordMetaPut, capacity: 4, want: 1},
+		{name: "remove", typ: recordEntryRemove, capacity: 64, want: 0},
+		{name: "purge", typ: recordNamespacePurge, capacity: 64, want: 0},
+		{name: "delete namespace", typ: recordNamespaceDelete, capacity: 64, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := reservedUnits(tt.typ, tt.capacity); got != tt.want {
+				t.Fatalf("reservedUnits() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCompactionFailureLeavesJournal(t *testing.T) {
+	flash, dev := testdev.New(t)
+	if err := Format(dev, FormatOptions{}); err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	fillJournal(t, store, ns)
+	want := dump(t, store)
+	// The next write compacts: two block erases, two snapshot records, the
+	// erase and the write of the master node.
+	for op := 1; op <= 6; op++ {
+		flash.CutPower(testflash.PowerCut{Op: op, Transient: true})
+		if err := store.PutMeta(ns, "key", []byte("late")); err == nil {
+			t.Fatalf("PutMeta() with operation %d failing error = nil", op)
+		}
+		if got := dump(t, store); !got.sameContent(want) {
+			t.Fatalf("content after a failed compaction at operation %d differs\ngot:%s\nwant:%s", op, got.describe(), want.describe())
+		}
+	}
+}
+
+func TestCompactionCommitCompletesDespiteError(t *testing.T) {
+	flash, dev := testdev.New(t)
+	if err := Format(dev, FormatOptions{}); err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	fillJournal(t, store, ns)
+	// The master write fails after it programmed the whole node.
+	flash.CutPower(testflash.PowerCut{Op: 6, Keep: dev.WriteSize(), Transient: true})
+	if err := store.PutMeta(ns, "key", []byte("late")); err != nil {
+		t.Fatalf("PutMeta() error = %v, want the compaction to count as committed", err)
+	}
+	if got, err := mountOK(t, dev).GetMeta(ns, "key"); err != nil || string(got) != "late" {
+		t.Fatalf("GetMeta() after remount = %q, %v, want late", got, err)
+	}
+}

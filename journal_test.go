@@ -10,7 +10,7 @@ import (
 )
 
 func TestJournalAppendReplay(t *testing.T) {
-	dev := newFormattedDevice(t, FormatOptions{JournalBlocks: 1})
+	dev := newFormattedDevice(t, FormatOptions{JournalBlocks: 2})
 	store, err := Mount(dev, MountOptions{})
 	if err != nil {
 		t.Fatalf("Mount() error = %v", err)
@@ -22,7 +22,7 @@ func TestJournalAppendReplay(t *testing.T) {
 		t.Fatalf("append(two) error = %v", err)
 	}
 
-	entries, bad, err := openJournal(dev, store.super).replay()
+	entries, bad, err := openJournal(dev, store.super, 0).replay()
 	if err != nil || bad != 0 {
 		t.Fatalf("replay() bad = %d, error = %v, want 0, nil", bad, err)
 	}
@@ -38,7 +38,7 @@ func TestJournalAppendReplay(t *testing.T) {
 }
 
 func TestJournalSkipsCorruptEntry(t *testing.T) {
-	dev := newFormattedDevice(t, FormatOptions{JournalBlocks: 1})
+	dev := newFormattedDevice(t, FormatOptions{JournalBlocks: 2})
 	store, err := Mount(dev, MountOptions{})
 	if err != nil {
 		t.Fatalf("Mount() error = %v", err)
@@ -57,7 +57,7 @@ func TestJournalSkipsCorruptEntry(t *testing.T) {
 	if err := store.journal.append(journalEntry{Type: 1, Data: []byte("three")}); err != nil {
 		t.Fatalf("append(three) error = %v", err)
 	}
-	reopened := openJournal(dev, store.super)
+	reopened := openJournal(dev, store.super, 0)
 	entries, bad, err := reopened.replay()
 	if err != nil {
 		t.Fatalf("replay() error = %v", err)
@@ -137,7 +137,7 @@ func TestJournalFailedWrite(t *testing.T) {
 			if err != nil {
 				t.Fatalf("mountSuperblock() error = %v", err)
 			}
-			j := openJournal(dev, sb)
+			j := openJournal(dev, sb, 0)
 			if err := j.append(journalEntry{Type: 1, Data: []byte("one")}); err != nil {
 				t.Fatalf("append(one) error = %v", err)
 			}

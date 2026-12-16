@@ -2,6 +2,7 @@ package scree
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 
@@ -15,13 +16,22 @@ const (
 	masterOffsetSequence   = 8
 	masterOffsetFreeStart  = 16
 	masterOffsetFreeBlocks = 20
-	masterOffsetCRC        = 24
+	masterOffsetRegion     = 24
+	masterOffsetCRC        = 28
+
+	// masterBlocks are the blocks of the two master nodes.
+	masterBlockA = 2
+	masterBlockB = 3
 )
 
+// masterNode is the commit point of the volume. The node with the higher
+// sequence is current; the other is the one the next commit overwrites.
 type masterNode struct {
 	Sequence   uint64
 	FreeStart  uint32
 	FreeBlocks uint32
+	// Region is the half of the journal area that holds the live journal.
+	Region uint32
 }
 
 func newMasterNode(sb superblock) masterNode {
@@ -35,6 +45,7 @@ func writeMaster(dev blkdev.BlockDevice, block int, m masterNode) error {
 	binary.LittleEndian.PutUint64(buf[masterOffsetSequence:], m.Sequence)
 	binary.LittleEndian.PutUint32(buf[masterOffsetFreeStart:], m.FreeStart)
 	binary.LittleEndian.PutUint32(buf[masterOffsetFreeBlocks:], m.FreeBlocks)
+	binary.LittleEndian.PutUint32(buf[masterOffsetRegion:], m.Region)
 	binary.LittleEndian.PutUint32(buf[masterOffsetCRC:], crc32.ChecksumIEEE(buf[:masterOffsetCRC]))
 	if err := dev.EraseBlock(block); err != nil {
 		return err
@@ -58,28 +69,49 @@ func readMaster(dev blkdev.BlockDevice, block int) (masterNode, error) {
 		Sequence:   binary.LittleEndian.Uint64(buf[masterOffsetSequence:]),
 		FreeStart:  binary.LittleEndian.Uint32(buf[masterOffsetFreeStart:]),
 		FreeBlocks: binary.LittleEndian.Uint32(buf[masterOffsetFreeBlocks:]),
+		Region:     binary.LittleEndian.Uint32(buf[masterOffsetRegion:]),
 	}, nil
 }
 
-func mountMaster(dev blkdev.BlockDevice) (masterNode, error) {
-	a, errA := readMaster(dev, 2)
-	b, errB := readMaster(dev, 3)
-	if errA == nil && errB == nil {
-		if b.Sequence > a.Sequence {
-			return b, nil
-		}
-		return a, nil
+// mountMaster returns the current master node and the block it is in.
+func mountMaster(dev blkdev.BlockDevice) (masterNode, int, error) {
+	a, errA := readMaster(dev, masterBlockA)
+	b, errB := readMaster(dev, masterBlockB)
+	switch {
+	case errA == nil && errB == nil && b.Sequence > a.Sequence:
+		return b, masterBlockB, nil
+	case errA == nil:
+		return a, masterBlockA, nil
+	case errB == nil:
+		return b, masterBlockB, nil
 	}
-	if errA == nil {
-		return a, nil
+	return masterNode{}, 0, fmt.Errorf("primary master: %w; backup master: %w", errA, errB)
+}
+
+// commitMaster makes m the current master node by writing it over the other
+// node. A power loss during the write leaves the node that was current, and
+// the write is complete when its CRC reads back valid. It returns the block
+// of the new node.
+func commitMaster(dev blkdev.BlockDevice, current int, m masterNode) (int, error) {
+	block := masterBlockA + masterBlockB - current
+	err := writeMaster(dev, block, m)
+	if err == nil {
+		return block, nil
 	}
-	if errB == nil {
-		return b, nil
+	got, readErr := readMaster(dev, block)
+	switch {
+	case readErr == nil && got == m:
+		return block, nil
+	case readErr != nil && !errors.Is(readErr, ErrCorrupt):
+		return current, fmt.Errorf("%w: %w; read back: %w", errUnverified, err, readErr)
 	}
-	return masterNode{}, fmt.Errorf("primary master: %w; backup master: %w", errA, errB)
+	return current, err
 }
 
 func validateMaster(sb superblock, m masterNode) error {
+	if m.Region > 1 {
+		return ErrCorrupt
+	}
 	if m.FreeStart != sb.JournalStart+sb.JournalBlocks {
 		return ErrCorrupt
 	}

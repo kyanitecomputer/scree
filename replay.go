@@ -71,6 +71,11 @@ func (s *Store) applyRecord(entry journalEntry) error {
 			return ErrCorrupt
 		}
 		s.logs[NamespaceID(binary.LittleEndian.Uint64(entry.Data))].removeUpTo(binary.LittleEndian.Uint64(entry.Data[8:]))
+	case recordNextNamespace:
+		if len(entry.Data) < 8 {
+			return ErrCorrupt
+		}
+		s.nextNS = max(s.nextNS, NamespaceID(binary.LittleEndian.Uint64(entry.Data)))
 	case recordSetLastSequence:
 		if len(entry.Data) < 16 {
 			return ErrCorrupt

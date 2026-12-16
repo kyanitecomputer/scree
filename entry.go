@@ -73,7 +73,7 @@ func (s *Store) Append(ns NamespaceID, entry *Entry) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := s.journal.append(journalEntry{Type: recordEntry, Data: data}); err != nil {
+	if err := s.appendRecord(recordEntry, data); err != nil {
 		return 0, err
 	}
 	s.applyEntry(record)
@@ -157,10 +157,7 @@ func (s *Store) RemoveEntry(ns NamespaceID, seq uint64) error {
 	if _, ok := s.logs[ns].get(seq); !ok {
 		return ErrNotFound
 	}
-	data := make([]byte, 16)
-	binary.LittleEndian.PutUint64(data, uint64(ns))
-	binary.LittleEndian.PutUint64(data[8:], seq)
-	if err := s.journal.append(journalEntry{Type: recordEntryRemove, Data: data}); err != nil {
+	if err := s.appendRecord(recordEntryRemove, encodeNamespaceSequence(ns, seq)); err != nil {
 		return err
 	}
 	s.logs[ns].remove(seq)
@@ -186,7 +183,7 @@ func (s *Store) Purge(ns NamespaceID) (uint64, error) {
 	}
 	data := make([]byte, 8)
 	binary.LittleEndian.PutUint64(data, uint64(ns))
-	if err := s.journal.append(journalEntry{Type: recordNamespacePurge, Data: data}); err != nil {
+	if err := s.appendRecord(recordNamespacePurge, data); err != nil {
 		return 0, err
 	}
 	return s.logs[ns].removeUpTo(math.MaxUint64), nil
@@ -209,10 +206,7 @@ func (s *Store) PurgeUpTo(ns NamespaceID, seq uint64) (uint64, error) {
 	if first := s.logs[ns].firstSeq(); first == 0 || first > seq {
 		return 0, nil
 	}
-	data := make([]byte, 16)
-	binary.LittleEndian.PutUint64(data, uint64(ns))
-	binary.LittleEndian.PutUint64(data[8:], seq)
-	if err := s.journal.append(journalEntry{Type: recordNamespacePurgeUpTo, Data: data}); err != nil {
+	if err := s.appendRecord(recordNamespacePurgeUpTo, encodeNamespaceSequence(ns, seq)); err != nil {
 		return 0, err
 	}
 	return s.logs[ns].removeUpTo(seq), nil
@@ -236,10 +230,7 @@ func (s *Store) SetLastSequence(ns NamespaceID, seq uint64) (uint64, error) {
 	if s.logs[ns].lastSeq() == seq {
 		return 0, nil
 	}
-	data := make([]byte, 16)
-	binary.LittleEndian.PutUint64(data, uint64(ns))
-	binary.LittleEndian.PutUint64(data[8:], seq)
-	if err := s.journal.append(journalEntry{Type: recordSetLastSequence, Data: data}); err != nil {
+	if err := s.appendRecord(recordSetLastSequence, encodeNamespaceSequence(ns, seq)); err != nil {
 		return 0, err
 	}
 	return s.logFor(ns).setLast(seq), nil
@@ -267,6 +258,15 @@ func (s *Store) logFor(ns NamespaceID) *entryLog {
 		s.logs[ns] = log
 	}
 	return log
+}
+
+// encodeNamespaceSequence encodes the record of a change to the sequences of
+// a namespace.
+func encodeNamespaceSequence(ns NamespaceID, seq uint64) []byte {
+	data := make([]byte, 16)
+	binary.LittleEndian.PutUint64(data, uint64(ns))
+	binary.LittleEndian.PutUint64(data[8:], seq)
+	return data
 }
 
 func encodeEntryRecord(record entryRecord) ([]byte, error) {
