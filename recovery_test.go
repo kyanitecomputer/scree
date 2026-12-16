@@ -89,3 +89,41 @@ func TestTornAppendIsSkipped(t *testing.T) {
 		}
 	}
 }
+
+// FuzzReplay writes records of any type and content, with valid framing,
+// into a journal. Mount must reject them with an error or mount a store
+// that stays consistent: it compacts and remounts to the same content.
+func FuzzReplay(f *testing.F) {
+	f.Add([]byte{byte(recordNamespaceCreate), 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 'a'})
+	f.Add([]byte{byte(recordEntryRemove), 3, 1, 2, 3, byte(recordSetLastSequence), 16})
+	f.Add([]byte{byte(recordNextNamespace), 8, 9, 0, 0, 0, 0, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		_, dev := testdev.New(t)
+		if err := Format(dev, FormatOptions{}); err != nil {
+			t.Fatalf("Format() error = %v", err)
+		}
+		sb, err := mountSuperblock(dev)
+		if err != nil {
+			t.Fatalf("mountSuperblock() error = %v", err)
+		}
+		j := openJournal(dev, sb, 0)
+		for len(data) >= 2 {
+			n := min(int(data[1]), len(data)-2)
+			if err := j.append(journalEntry{Type: recordType(data[0]), Data: data[2 : 2+n]}); err != nil {
+				break
+			}
+			data = data[2+n:]
+		}
+		store, err := Mount(dev, MountOptions{})
+		if err != nil {
+			return
+		}
+		want := dump(t, store)
+		if err := store.compact(0); err != nil {
+			return
+		}
+		if got := dump(t, mountOK(t, dev)); !got.sameContent(want) {
+			t.Fatalf("content after compaction differs\ngot:%s\nwant:%s", got.describe(), want.describe())
+		}
+	})
+}
