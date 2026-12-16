@@ -46,11 +46,74 @@ func TestMountFallsBackToBackupMaster(t *testing.T) {
 	}
 }
 
-func TestMountUnformatted(t *testing.T) {
-	dev := newDevice(t)
-	_, err := Mount(dev, MountOptions{})
-	if !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("Mount() error = %v, want %v", err, ErrCorrupt)
+func TestMountSuperblockStates(t *testing.T) {
+	tests := []struct {
+		name    string
+		damage  func(t *testing.T, dev blkdev.BlockDevice)
+		dev     func(blkdev.BlockDevice) blkdev.BlockDevice
+		wantErr error // nil means the volume mounts
+	}{
+		{name: "blank", damage: func(t *testing.T, dev blkdev.BlockDevice) { eraseBlocks(t, dev, 0, 1, 2, 3) }, wantErr: ErrNotFormatted},
+		{name: "primary erased", damage: func(t *testing.T, dev blkdev.BlockDevice) { eraseBlocks(t, dev, 0) }},
+		{name: "primary erased, backup torn", damage: func(t *testing.T, dev blkdev.BlockDevice) {
+			eraseBlocks(t, dev, 0)
+			tearBlock(t, dev, 1, 20)
+		}, wantErr: ErrNotFormatted},
+		{name: "primary erased, backup torn in the version", damage: func(t *testing.T, dev blkdev.BlockDevice) {
+			eraseBlocks(t, dev, 0)
+			tearBlock(t, dev, 1, superOffsetVersion+2)
+		}, wantErr: ErrNotFormatted},
+		{name: "primary torn, backup erased", damage: func(t *testing.T, dev blkdev.BlockDevice) {
+			tearBlock(t, dev, 0, 20)
+			eraseBlocks(t, dev, 1)
+		}, wantErr: ErrCorrupt},
+		{name: "both torn", damage: func(t *testing.T, dev blkdev.BlockDevice) {
+			tearBlock(t, dev, 0, 20)
+			tearBlock(t, dev, 1, 20)
+		}, wantErr: ErrCorrupt},
+		{name: "primary erased, backup unreadable", damage: func(t *testing.T, dev blkdev.BlockDevice) { eraseBlocks(t, dev, 0) },
+			dev: func(dev blkdev.BlockDevice) blkdev.BlockDevice { return failingReadDevice{dev, map[int]bool{1: true}} }, wantErr: errTestIO},
+		{name: "masters erased", damage: func(t *testing.T, dev blkdev.BlockDevice) { eraseBlocks(t, dev, 2, 3) }, wantErr: ErrCorrupt},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := newFormattedDevice(t, FormatOptions{})
+			tt.damage(t, dev)
+			if tt.dev != nil {
+				dev = tt.dev(dev)
+			}
+			_, err := Mount(dev, MountOptions{})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Mount() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == ErrCorrupt && errors.Is(err, ErrNotFormatted) {
+				t.Fatalf("Mount() error = %v is also %v", err, ErrNotFormatted)
+			}
+		})
+	}
+}
+
+func eraseBlocks(t *testing.T, dev blkdev.BlockDevice, blocks ...int) {
+	t.Helper()
+	for _, block := range blocks {
+		if err := dev.EraseBlock(block); err != nil {
+			t.Fatalf("EraseBlock(%d) error = %v", block, err)
+		}
+	}
+}
+
+// tearBlock leaves only the first n bytes of the unit at the start of a
+// block, as a program that lost power does.
+func tearBlock(t *testing.T, dev blkdev.BlockDevice, block, n int) {
+	t.Helper()
+	unit := make([]byte, unitSize(dev.WriteSize()))
+	if err := dev.ReadAt(block, 0, unit); err != nil {
+		t.Fatalf("ReadAt(%d) error = %v", block, err)
+	}
+	fillErased(unit[n:], dev.EraseValue())
+	eraseBlocks(t, dev, block)
+	if err := dev.WriteAt(block, 0, unit); err != nil {
+		t.Fatalf("WriteAt(%d) error = %v", block, err)
 	}
 }
 

@@ -6,6 +6,12 @@ var (
 	// ErrCorrupt reports malformed or inconsistent storage contents.
 	ErrCorrupt = errors.New("scree: corrupt store")
 
+	// ErrNotFormatted reports a device without a Scree volume: its primary
+	// superblock is erased and its backup holds no valid one, which is what
+	// blank flash and an interrupted Format leave. Mount never formats; a
+	// caller that sees this error may call Format.
+	ErrNotFormatted = errors.New("scree: not formatted")
+
 	// ErrAuthenticationFailed reports authenticated storage verification failure.
 	ErrAuthenticationFailed = errors.New("scree: authentication failed")
 

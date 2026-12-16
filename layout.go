@@ -2,6 +2,7 @@ package scree
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
@@ -32,6 +33,10 @@ const (
 
 	superFlagAuth = uint32(1 << 0)
 )
+
+// errErased reports a superblock that was never written. It is a form of
+// ErrCorrupt, which Mount turns into ErrNotFormatted if the backup is bad too.
+var errErased = fmt.Errorf("superblock is erased: %w", ErrCorrupt)
 
 type superblock struct {
 	BlockSize     uint32
@@ -85,6 +90,14 @@ func newSuperblock(dev blkdev.BlockDevice, opts FormatOptions) (superblock, erro
 }
 
 func writeSuperblock(dev blkdev.BlockDevice, block int, sb superblock) error {
+	if err := dev.EraseBlock(block); err != nil {
+		return err
+	}
+	return programSuperblock(dev, block, sb)
+}
+
+// programSuperblock writes sb to an erased block.
+func programSuperblock(dev blkdev.BlockDevice, block int, sb superblock) error {
 	buf := make([]byte, unitSize(dev.WriteSize()))
 	copy(buf[superOffsetMagic:], superMagic)
 	binary.LittleEndian.PutUint32(buf[superOffsetVersion:], superVersion)
@@ -95,9 +108,6 @@ func writeSuperblock(dev blkdev.BlockDevice, block int, sb superblock) error {
 	binary.LittleEndian.PutUint32(buf[superOffsetJournalBlocks:], sb.JournalBlocks)
 	binary.LittleEndian.PutUint32(buf[superOffsetFlags:], sb.Flags)
 	binary.LittleEndian.PutUint32(buf[superOffsetCRC:], crc32.ChecksumIEEE(buf[:superOffsetCRC]))
-	if err := dev.EraseBlock(block); err != nil {
-		return err
-	}
 	return dev.WriteAt(block, 0, buf)
 }
 
@@ -106,15 +116,18 @@ func readSuperblock(dev blkdev.BlockDevice, block int) (superblock, error) {
 	if err := dev.ReadAt(block, 0, buf); err != nil {
 		return superblock{}, err
 	}
+	if isErased(buf, dev.EraseValue()) {
+		return superblock{}, errErased
+	}
 	if string(buf[superOffsetMagic:superOffsetMagic+len(superMagic)]) != superMagic {
 		return superblock{}, ErrCorrupt
-	}
-	if binary.LittleEndian.Uint32(buf[superOffsetVersion:]) != superVersion {
-		return superblock{}, ErrUnsupportedFormat
 	}
 	gotCRC := binary.LittleEndian.Uint32(buf[superOffsetCRC:])
 	if gotCRC != crc32.ChecksumIEEE(buf[:superOffsetCRC]) {
 		return superblock{}, ErrCorrupt
+	}
+	if binary.LittleEndian.Uint32(buf[superOffsetVersion:]) != superVersion {
+		return superblock{}, ErrUnsupportedFormat
 	}
 	sb := superblock{
 		BlockSize:     binary.LittleEndian.Uint32(buf[superOffsetBlockSize:]),
@@ -141,6 +154,9 @@ func mountSuperblock(dev blkdev.BlockDevice) (superblock, error) {
 	backup, backupErr := readSuperblock(dev, 1)
 	if backupErr == nil {
 		return backup, nil
+	}
+	if errors.Is(err, errErased) && errors.Is(backupErr, ErrCorrupt) {
+		return superblock{}, ErrNotFormatted
 	}
 	return superblock{}, fmt.Errorf("primary superblock: %w; backup superblock: %w", err, backupErr)
 }
