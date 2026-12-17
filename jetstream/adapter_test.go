@@ -66,8 +66,8 @@ func TestStreamStoreConcurrentUse(t *testing.T) {
 					t.Errorf("StoreMsg() error = %v", err)
 					return
 				}
-				cs.UpdateDelivered(uint64(i), uint64(i), 1, 0)
-				cs.State()
+				_ = cs.UpdateDelivered(uint64(i), uint64(i), 1, 0)
+				_, _ = cs.State()
 			}
 		})
 		wg.Go(func() {

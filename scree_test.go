@@ -86,7 +86,7 @@ func TestMountSuperblockStates(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("Mount() error = %v, want %v", err, tt.wantErr)
 			}
-			if tt.wantErr == ErrCorrupt && errors.Is(err, ErrNotFormatted) {
+			if errors.Is(tt.wantErr, ErrCorrupt) && errors.Is(err, ErrNotFormatted) {
 				t.Fatalf("Mount() error = %v is also %v", err, ErrNotFormatted)
 			}
 		})
