@@ -29,10 +29,10 @@ func TestConcurrentUse(t *testing.T) {
 		})
 		wg.Go(func() {
 			for range 20 {
-				store.FirstSequence(ns)
-				store.LoadEntryBySubject(ns, fmt.Sprint(w), 1)
-				store.MetaKeys(ns)
-				store.ListNamespaces()
+				_, _ = store.FirstSequence(ns)
+				_, _ = store.LoadEntryBySubject(ns, fmt.Sprint(w), 1)
+				_, _ = store.MetaKeys(ns)
+				_, _ = store.ListNamespaces()
 			}
 		})
 	}
