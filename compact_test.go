@@ -186,3 +186,28 @@ func TestCompactionCommitCompletesDespiteError(t *testing.T) {
 		t.Fatalf("GetMeta() after remount = %q, %v, want late", got, err)
 	}
 }
+
+func TestStatsTrackTheJournal(t *testing.T) {
+	dev := newFormattedDevice(t, FormatOptions{})
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	stats := store.Stats()
+	if stats.JournalUnits != journalUnits || stats.JournalUsedUnits != 1 || stats.Compactions != 0 {
+		t.Fatalf("Stats() after the namespace = %+v", stats)
+	}
+	fillJournal(t, store, ns)
+	full := store.Stats()
+	if full.JournalUsedUnits <= stats.JournalUsedUnits || full.Compactions != 0 {
+		t.Fatalf("Stats() with a full journal = %+v", full)
+	}
+	if err := store.PutMeta(ns, "key", []byte("compacts")); err != nil {
+		t.Fatalf("PutMeta() error = %v", err)
+	}
+	after := store.Stats()
+	if after.Compactions != 1 || after.JournalUsedUnits >= full.JournalUsedUnits {
+		t.Fatalf("Stats() after the compaction = %+v, was %+v", after, full)
+	}
+	if got := mountOK(t, dev).Stats(); got.Compactions != 1 || got.JournalUsedUnits != after.JournalUsedUnits {
+		t.Fatalf("Stats() after a remount = %+v, want %+v", got, after)
+	}
+}

@@ -107,18 +107,35 @@ func newStore(dev blkdev.BlockDevice, sb superblock, master masterNode, slot int
 	}
 }
 
-// Stats returns storage statistics. They come from the layout fixed at
-// format time, so they need no error and stay available after Close.
+// Stats returns storage statistics. They need no error and stay available
+// after Close.
 func (s *Store) Stats() StoreStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return StoreStats{TotalBlocks: int(s.super.BlockCount), FreeBlocks: int(s.master.FreeBlocks)}
+	return StoreStats{
+		TotalBlocks:      int(s.super.BlockCount),
+		FreeBlocks:       int(s.master.FreeBlocks),
+		JournalUnits:     s.journal.capacityUnits(),
+		JournalUsedUnits: s.journal.nextUnit,
+		Compactions:      s.master.Sequence,
+	}
 }
 
 // StoreStats describes storage usage.
 type StoreStats struct {
+	// TotalBlocks and FreeBlocks come from the layout fixed at format time.
 	TotalBlocks int
 	FreeBlocks  int
+
+	// JournalUnits is how many records the live journal region holds when
+	// full, JournalUsedUnits how many it holds now. A write that finds the
+	// region nearly full compacts the journal into the other one.
+	JournalUnits     int
+	JournalUsedUnits int
+
+	// Compactions is how often the journal moved to the other region since
+	// the volume was formatted.
+	Compactions uint64
 }
 
 // Close syncs the device and closes the store, whose methods then return
