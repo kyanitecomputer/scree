@@ -5,7 +5,6 @@ package scree
 
 import (
 	"encoding/binary"
-	"errors"
 	"maps"
 	"slices"
 )
@@ -74,6 +73,11 @@ func (s *Store) compact(reserve int) error {
 			return err
 		}
 	}
+	// A block whose erase was ignored still holds records from before the
+	// last compaction, which replay would take for new ones.
+	if err := next.checkErased(); err != nil {
+		return err
+	}
 	if err := s.dev.Sync(); err != nil {
 		return err
 	}
@@ -83,9 +87,6 @@ func (s *Store) compact(reserve int) error {
 	s.copied = false
 	slot, err := commitMaster(s.dev, s.masterSlot, master)
 	if err != nil {
-		if errors.Is(err, errUnverified) {
-			s.journal.broken = err
-		}
 		return err
 	}
 	s.journal, s.master, s.masterSlot = next, master, slot

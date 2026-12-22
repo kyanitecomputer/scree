@@ -217,3 +217,36 @@ func TestStatsTrackTheJournal(t *testing.T) {
 		t.Fatalf("Stats() after a remount = %+v, want %+v", got, after)
 	}
 }
+
+// TestIgnoredEraseDoesNotRestoreOldRecords ignores the erase of the second
+// block of a region, which holds a deleted key, in a compaction whose records
+// end right before it.
+func TestIgnoredEraseDoesNotRestoreOldRecords(t *testing.T) {
+	flash, dev := testdev.New(t)
+	if err := Format(dev, FormatOptions{}); err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	for i := range journalUnits/2 - 1 {
+		if err := store.PutMeta(ns, fmt.Sprint(i), nil); err != nil {
+			t.Fatalf("PutMeta(%d) error = %v", i, err)
+		}
+	}
+	if err := store.PutMeta(ns, "former", []byte("password")); err != nil {
+		t.Fatalf("PutMeta(former) error = %v", err)
+	}
+	if err := store.compact(1); err != nil {
+		t.Fatalf("compact() error = %v", err)
+	}
+	if err := store.DeleteMeta(ns, "former"); err != nil {
+		t.Fatalf("DeleteMeta() error = %v", err)
+	}
+	flash.CutPower(testflash.PowerCut{Op: 2, Ignored: true})
+	if err := store.compact(1); err == nil {
+		t.Fatal("compact() with an ignored erase error = nil")
+	}
+	if _, err := mountOK(t, dev).GetMeta(ns, "former"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetMeta(former) after a remount error = %v, want %v", err, ErrNotFound)
+	}
+}

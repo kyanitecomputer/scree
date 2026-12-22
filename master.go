@@ -52,7 +52,8 @@ func writeMaster(dev blkdev.BlockDevice, block int, m masterNode) error {
 	if err := dev.EraseBlock(block); err != nil {
 		return err
 	}
-	return dev.WriteAt(block, 0, buf)
+	_, err := programUnit(dev, block, 0, buf)
+	return err
 }
 
 func readMaster(dev blkdev.BlockDevice, block int) (masterNode, error) {
@@ -99,23 +100,15 @@ func mountMaster(dev blkdev.BlockDevice) (masterNode, int, error) {
 }
 
 // commitMaster makes m the current master node by writing it over the other
-// node. A power loss during the write leaves the node that was current, and
-// the write is complete when its CRC reads back valid. It returns the block
-// of the new node.
+// node, and returns the block of the new node. A power loss during the write
+// leaves the node that was current. After an error either node may be the
+// current one of the volume, until restoreCopies writes both.
 func commitMaster(dev blkdev.BlockDevice, current int, m masterNode) (int, error) {
 	block := masterBlockA + masterBlockB - current
-	err := writeMaster(dev, block, m)
-	if err == nil {
-		return block, nil
+	if err := writeMaster(dev, block, m); err != nil {
+		return current, err
 	}
-	got, readErr := readMaster(dev, block)
-	switch {
-	case readErr == nil && got == m:
-		return block, nil
-	case readErr != nil && !errors.Is(readErr, ErrCorrupt):
-		return current, fmt.Errorf("%w: %w; read back: %w", errUnverified, err, readErr)
-	}
-	return current, err
+	return block, nil
 }
 
 // missingCopies returns the blocks of the superblocks and master nodes that do
@@ -151,9 +144,6 @@ func missingCopies(dev blkdev.BlockDevice, sb superblock, m masterNode) ([]int, 
 // node as the only other one, damage to the current node would bring back the
 // journal from before the last compaction, or a region erased since.
 func (s *Store) restoreCopies() error {
-	if s.journal.broken != nil {
-		return s.journal.broken
-	}
 	if s.copied {
 		return nil
 	}

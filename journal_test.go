@@ -117,15 +117,17 @@ func TestJournalFailedWrite(t *testing.T) {
 	tests := []struct {
 		name         string
 		keep         int // bytes the failing write programs
+		ignored      bool
 		unreadable   bool
 		wantErr      error
 		wantNextUnit int
-		wantBroken   bool
+		wantTorn     bool
 	}{
-		{name: "nothing programmed", keep: 0, wantErr: testflash.ErrInjected, wantNextUnit: 1},
-		{name: "torn", keep: 14, wantErr: testflash.ErrInjected, wantNextUnit: 2},
+		{name: "nothing programmed", keep: 0, wantErr: testflash.ErrInjected, wantNextUnit: 1, wantTorn: true},
+		{name: "torn", keep: 14, wantErr: testflash.ErrInjected, wantNextUnit: 2, wantTorn: true},
+		{name: "ignored", ignored: true, wantErr: errNotWritten, wantNextUnit: 1, wantTorn: true},
 		{name: "programmed completely", keep: 256, wantNextUnit: 2},
-		{name: "unit unreadable", keep: 14, unreadable: true, wantErr: testflash.ErrInjected, wantNextUnit: 1, wantBroken: true},
+		{name: "unit unreadable", keep: 14, unreadable: true, wantErr: testflash.ErrInjected, wantNextUnit: 1, wantTorn: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -144,7 +146,7 @@ func TestJournalFailedWrite(t *testing.T) {
 			if tt.unreadable {
 				j.dev = failingReadDevice{dev, map[int]bool{journalStart: true}}
 			}
-			flash.CutPower(testflash.PowerCut{Op: 1, Keep: tt.keep, Transient: true})
+			flash.CutPower(testflash.PowerCut{Op: 1, Keep: tt.keep, Transient: true, Ignored: tt.ignored})
 			err = j.append(journalEntry{Type: 1, Data: []byte("two")})
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("append(two) error = %v, want %v", err, tt.wantErr)
@@ -152,10 +154,8 @@ func TestJournalFailedWrite(t *testing.T) {
 			if j.nextUnit != tt.wantNextUnit {
 				t.Fatalf("nextUnit = %d, want %d", j.nextUnit, tt.wantNextUnit)
 			}
-			if tt.wantBroken {
-				if err := j.append(journalEntry{Type: 1, Data: []byte("three")}); !errors.Is(err, tt.wantErr) {
-					t.Fatalf("append(three) error = %v, want %v", err, tt.wantErr)
-				}
+			if j.torn != tt.wantTorn {
+				t.Fatalf("torn = %v, want %v", j.torn, tt.wantTorn)
 			}
 		})
 	}
