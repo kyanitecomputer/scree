@@ -48,7 +48,7 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
 - The live state, with the space kept free, must fit in half of the journal area; writes return `ErrNoSpace` when it does not.
 - Authentication is not implemented yet: `Format` refuses `EnableAuth`, and `Mount` refuses volumes flagged as authenticated.
 - NAND support is defined at the driver interface level but does not have a block-device adapter yet.
-- The JetStream adapter is partial: it does not enforce stream limits (messages, bytes, age, per subject) or discard policies, consumer state stays in memory, the sourcing state of messages is not tracked, snapshots fail, encoded stream state and utilization are not reported, and subject queries walk the stream's entries. Each stream mounts its own device.
+- The JetStream adapter is partial: it does not enforce stream limits (messages, bytes, age, per subject) or discard policies, refuses streams with per-message TTL, lists at most 65536 interior deletes in the stream state (the count is exact), consumer state stays in memory, the sourcing state of messages is not tracked, snapshots fail, encoded stream state and utilization are not reported, and subject queries walk the stream's entries. Each stream mounts its own device.
 
 ## Packages
 

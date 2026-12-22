@@ -2,7 +2,7 @@ package scree
 
 import (
 	"iter"
-	"maps"
+	"math"
 	"slices"
 )
 
@@ -130,27 +130,55 @@ func (l *entryLog) findFirst(seq uint64) {
 	}
 }
 
-// ascending yields the live entries in sequence order.
-func (l *entryLog) ascending() iter.Seq[StoredEntry] {
+// between yields the live entries with sequences from first to last in order,
+// or in reverse if backward. It counts through the sequences until it missed
+// more than there are entries, and then sorts the rest, so that a gap of any
+// size costs no more than the entries do.
+func (l *entryLog) between(first, last uint64, backward bool) iter.Seq[StoredEntry] {
 	return func(yield func(StoredEntry) bool) {
 		if l.len() == 0 {
 			return
 		}
-		if l.last-l.first <= 2*uint64(len(l.entries)) {
-			for cur := l.first; ; cur++ {
-				if entry, ok := l.entries[cur]; ok && !yield(entry) {
-					return
-				}
-				// last may be the highest uint64, which no loop counts past.
-				if cur >= l.last {
-					return
-				}
+		first, last := max(first, l.first), min(last, l.last)
+		for missed := 0; first <= last && missed <= len(l.entries); {
+			cur := first
+			if backward {
+				cur = last
+			}
+			if entry, ok := l.entries[cur]; !ok {
+				missed++
+			} else if !yield(entry) {
+				return
+			}
+			// Stop here, as last may be the highest uint64.
+			if first == last {
+				return
+			}
+			if backward {
+				last--
+			} else {
+				first++
 			}
 		}
-		for _, cur := range slices.Sorted(maps.Keys(l.entries)) {
-			if !yield(l.entries[cur]) {
+		var rest []uint64
+		for seq := range l.entries {
+			if first <= seq && seq <= last {
+				rest = append(rest, seq)
+			}
+		}
+		slices.Sort(rest)
+		if backward {
+			slices.Reverse(rest)
+		}
+		for _, seq := range rest {
+			if !yield(l.entries[seq]) {
 				return
 			}
 		}
 	}
+}
+
+// ascending yields all live entries in sequence order.
+func (l *entryLog) ascending() iter.Seq[StoredEntry] {
+	return l.between(0, math.MaxUint64, false)
 }
