@@ -74,6 +74,7 @@ const (
 	opPurge
 	opPurgeUpTo
 	opSetLast
+	opEraseDeleted
 	numOpKinds
 )
 
@@ -160,6 +161,8 @@ func (o operation) resolve(m *model) (call func(*Store) error, apply func(*model
 		upTo := seqs[int(o.a)%len(seqs)]
 		return func(s *Store) error { _, err := s.PurgeUpTo(sp.id, upTo); return err },
 			func(m *model) { removeUpTo(m.spaces[name], upTo) }
+	case opEraseDeleted:
+		return (*Store).EraseDeleted, func(*model) {}
 	default:
 		last := uint64(o.a) % (sp.last + 1)
 		if last == sp.last {
@@ -447,7 +450,7 @@ func TestPowerCut(t *testing.T) {
 			{kind: opAppend, space: 0, a: 1, b: 20}, {kind: opAppend, space: 0, a: 2, b: 40},
 			{kind: opPutMeta, space: 1, a: 1, b: 50}, {kind: opAppend, space: 1, a: 3, b: 10},
 			{kind: opRemove, space: 0, a: 0}, {kind: opPutMeta, space: 1, a: 1, b: 60},
-			{kind: opPurgeUpTo, space: 0, a: 0}, {kind: opSetLast, space: 1, a: 0},
+			{kind: opPurgeUpTo, space: 0, a: 0}, {kind: opEraseDeleted, space: 0}, {kind: opSetLast, space: 1, a: 0},
 			{kind: opDeleteMeta, space: 1, a: 1}, {kind: opDelete, space: 0},
 		}},
 		{name: "random 1", journalBlocks: harnessJournalBlocks, ops: randomOps(1, 40)},

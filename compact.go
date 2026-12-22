@@ -120,6 +120,37 @@ func (s *Store) compact(reserve int) error {
 	return s.restoreCopies()
 }
 
+// EraseDeleted erases from the flash what the store no longer holds, such as
+// deleted keys and replaced passwords. Without it a removed or replaced value
+// stays readable on the flash until the journal has compacted twice, which may
+// take months. It compacts the journal and then erases the region the journal
+// was in, and so erases both regions. That takes some tens of milliseconds
+// per erase block of NOR flash, more for large ones, and the store is locked meanwhile.
+//
+// After an error or a loss of power old values may be left, and the caller has
+// to call it again.
+func (s *Store) EraseDeleted() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	if err := s.compact(0); err != nil {
+		return err
+	}
+	old := openJournal(s.dev, s.super, 1-int(s.master.Region))
+	if err := old.erase(); err != nil {
+		return err
+	}
+	if err := old.checkErased(); err != nil {
+		return err
+	}
+	return s.dev.Sync()
+}
+
 // snapshot returns the records that rebuild the live state: the namespaces,
 // each followed by its metadata and entries, and what is needed to go on
 // numbering namespaces and entries where the store left off.
