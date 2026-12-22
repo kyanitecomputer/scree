@@ -144,7 +144,8 @@ func (s *Store) LastSequence(ns NamespaceID) (uint64, error) {
 	return last, nil
 }
 
-// RemoveEntry removes a single entry from a namespace.
+// RemoveEntry removes a single entry from a namespace. The entry stays on the
+// flash until EraseDeleted.
 func (s *Store) RemoveEntry(ns NamespaceID, seq uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

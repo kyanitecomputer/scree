@@ -1,6 +1,7 @@
 package jetstream
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"slices"
@@ -370,5 +371,37 @@ func TestConsumerStateIsCopied(t *testing.T) {
 func TestStreamStoreSnapshotFails(t *testing.T) {
 	if _, err := newTestStreamStore(t).Snapshot(time.Second, true, true); err == nil {
 		t.Fatal("Snapshot() succeeded")
+	}
+}
+
+func TestStreamStoreEraseMsg(t *testing.T) {
+	dev := newTestDevice(t)
+	if err := scree.Format(dev, scree.FormatOptions{}); err != nil {
+		t.Fatalf("scree.Format() error = %v", err)
+	}
+	screeStore, err := scree.Mount(dev, scree.MountOptions{})
+	if err != nil {
+		t.Fatalf("scree.Mount() error = %v", err)
+	}
+	ns, err := screeStore.CreateNamespace("test")
+	if err != nil {
+		t.Fatalf("CreateNamespace() error = %v", err)
+	}
+	store := &streamStore{storage: server.StorageType(1000), store: screeStore, ns: ns}
+	secret := []byte("secret payload")
+	if _, _, err := store.StoreMsg("foo", nil, secret, 0); err != nil {
+		t.Fatalf("StoreMsg() error = %v", err)
+	}
+	if removed, err := store.EraseMsg(1); err != nil || !removed {
+		t.Fatalf("EraseMsg() = %v, %v, want true, nil", removed, err)
+	}
+	buf := make([]byte, dev.BlockSize())
+	for block := range dev.BlockCount() {
+		if err := dev.ReadAt(block, 0, buf); err != nil {
+			t.Fatalf("ReadAt(%d) error = %v", block, err)
+		}
+		if bytes.Contains(buf, secret) {
+			t.Fatalf("block %d still holds the erased message", block)
+		}
 	}
 }

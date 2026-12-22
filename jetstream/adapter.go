@@ -257,7 +257,16 @@ func (s *streamStore) RemoveMsg(seq uint64) (bool, error) {
 	return true, nil
 }
 
-func (s *streamStore) EraseMsg(seq uint64) (bool, error) { return s.RemoveMsg(seq) }
+// EraseMsg removes the message and erases it from the flash, which erases the
+// whole journal and takes seconds. After an error of the erase the message is
+// removed, but may still be on the flash.
+func (s *streamStore) EraseMsg(seq uint64) (bool, error) {
+	removed, err := s.RemoveMsg(seq)
+	if err != nil {
+		return removed, err
+	}
+	return removed, s.store.EraseDeleted()
+}
 
 // Purge removes all messages and returns how many it removed.
 func (s *streamStore) Purge() (uint64, error) {

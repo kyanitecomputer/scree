@@ -78,7 +78,7 @@ func (s *Store) MetaKeys(ns NamespaceID) ([]string, error) {
 }
 
 // DeleteMeta removes metadata from a namespace. It writes nothing if there is
-// no such key.
+// no such key. The value stays on the flash until EraseDeleted.
 func (s *Store) DeleteMeta(ns NamespaceID, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
