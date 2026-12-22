@@ -28,6 +28,10 @@ type PowerCut struct {
 	// Transient makes the operation fail with ErrInjected while the flash
 	// keeps power, as a bus error does.
 	Transient bool
+
+	// Ignored makes the operation do nothing and report success, as NOR
+	// flash does without write enable or with block protection.
+	Ignored bool
 }
 
 // tornMask selects the bits of a half programmed or erased byte.
@@ -35,7 +39,8 @@ const tornMask = 0x0f
 
 // CutPower arms a power cut: the cut.Op-th program or erase operation from
 // now on is cut short, and the flash then fails every operation with
-// ErrPowerLost until PowerOn. With cut.Transient only that operation fails.
+// ErrPowerLost until PowerOn. With cut.Transient only that operation fails,
+// and with cut.Ignored none does.
 func (n *NOR) CutPower(cut PowerCut) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -83,6 +88,9 @@ func (n *NOR) startOp(size int) (keep int, torn bool, cutErr error) {
 		return size, false, nil
 	}
 	n.fired = true
+	if n.cut.Ignored {
+		return 0, false, nil
+	}
 	cutErr = ErrInjected
 	if !n.cut.Transient {
 		n.lost = true

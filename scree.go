@@ -79,6 +79,27 @@ func Mount(dev blkdev.BlockDevice, opts MountOptions) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if sb.Flags&superFlagAuth != 0 {
+		return nil, fmt.Errorf("%w: authenticated volumes are not implemented", ErrUnsupportedFormat)
+	}
+	// Once more after an error, as a read that failed or came back blank may
+	// have been a passing fault.
+	for range 2 {
+		var store *Store
+		if store, err = mountJournal(dev, sb); err == nil {
+			store.readOnly = opts.ReadOnly
+			return store, nil
+		}
+	}
+	return nil, err
+}
+
+// mountJournal returns the store with the content of the journal. Flash that
+// does not answer for a moment reads as erased, which ends the journal early,
+// and the next compaction would lose the records after that for good. Such a
+// spell either lasts until the master nodes are read again or is over when
+// the end of the journal is.
+func mountJournal(dev blkdev.BlockDevice, sb superblock) (*Store, error) {
 	master, slot, err := mountMaster(dev)
 	if err != nil {
 		return nil, err
@@ -86,14 +107,21 @@ func Mount(dev blkdev.BlockDevice, opts MountOptions) (*Store, error) {
 	if err := validateMaster(sb, master); err != nil {
 		return nil, err
 	}
-	if sb.Flags&superFlagAuth != 0 {
-		return nil, fmt.Errorf("%w: authenticated volumes are not implemented", ErrUnsupportedFormat)
-	}
 	store := newStore(dev, sb, master, slot)
-	store.readOnly = opts.ReadOnly
 	if err := store.replayEntries(); err != nil {
 		return nil, err
 	}
+	again, _, err := mountMaster(dev)
+	if err != nil {
+		return nil, err
+	}
+	if again != master {
+		return nil, fmt.Errorf("%w: the master node changed during the mount", ErrCorrupt)
+	}
+	if err := store.journal.checkEnd(); err != nil {
+		return nil, err
+	}
+	store.torn = store.journal.torn
 	return store, nil
 }
 
@@ -153,7 +181,8 @@ type StoreStats struct {
 
 	// TornRecord tells that Mount found no valid record in the last unit of
 	// the journal. That is what a write cut short by power loss leaves, which
-	// loses nothing that was stored; damage to the last record looks the same.
+	// loses nothing that was stored; damage to the last record looks the same,
+	// and so does a stray bit in the unused part of the journal.
 	TornRecord bool
 }
 

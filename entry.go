@@ -178,7 +178,7 @@ func (s *Store) Purge(ns NamespaceID) (uint64, error) {
 	if err := s.checkNamespace(ns); err != nil {
 		return 0, err
 	}
-	if s.logs[ns].len() == 0 {
+	if s.logs[ns].len() == 0 && !s.journal.torn {
 		return 0, nil
 	}
 	data := make([]byte, 8)
@@ -203,7 +203,7 @@ func (s *Store) PurgeUpTo(ns NamespaceID, seq uint64) (uint64, error) {
 	if err := s.checkNamespace(ns); err != nil {
 		return 0, err
 	}
-	if first := s.logs[ns].firstSeq(); first == 0 || first > seq {
+	if first := s.logs[ns].firstSeq(); (first == 0 || first > seq) && !s.journal.torn {
 		return 0, nil
 	}
 	if err := s.appendRecord(recordNamespacePurgeUpTo, encodeNamespaceSequence(ns, seq)); err != nil {
@@ -227,7 +227,7 @@ func (s *Store) SetLastSequence(ns NamespaceID, seq uint64) (uint64, error) {
 	if err := s.checkNamespace(ns); err != nil {
 		return 0, err
 	}
-	if s.logs[ns].lastSeq() == seq {
+	if s.logs[ns].lastSeq() == seq && !s.journal.torn {
 		return 0, nil
 	}
 	if err := s.appendRecord(recordSetLastSequence, encodeNamespaceSequence(ns, seq)); err != nil {

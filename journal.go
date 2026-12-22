@@ -1,9 +1,7 @@
 package scree
 
 import (
-	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"hash/crc32"
 
@@ -26,11 +24,9 @@ type journal struct {
 	blocks    int
 	writeUnit int
 	nextUnit  int
-	// torn tells that the last unit before nextUnit holds no valid record.
+	// torn tells that the last unit before nextUnit holds no valid record, or
+	// that a failed write left a unit in an unknown state.
 	torn bool
-	// broken is the error of a write after which the state of its unit
-	// could not be read. The journal refuses appends from then on.
-	broken error
 }
 
 // recordType identifies the kind of a journal record. The values are part of
@@ -80,9 +76,6 @@ func (j *journal) erase() error {
 }
 
 func (j *journal) append(entry journalEntry) error {
-	if j.broken != nil {
-		return j.broken
-	}
 	if err := j.check(entry); err != nil {
 		return err
 	}
@@ -97,12 +90,16 @@ func (j *journal) append(entry journalEntry) error {
 	copy(buf[journalOffsetData:], entry.Data)
 	binary.LittleEndian.PutUint32(buf[journalOffsetCRC:], journalCRC(buf, len(entry.Data)))
 	block, off := j.location(j.nextUnit)
-	if err := j.dev.WriteAt(block, off, buf); err != nil {
-		return j.afterFailedWrite(block, off, buf, err)
+	got, err := programUnit(j.dev, block, off, buf)
+	// Also after a read back that is erased: it may have been the read that
+	// went wrong.
+	j.torn = err != nil
+	if err == nil || got != nil && !isErased(got, j.dev.EraseValue()) {
+		// The unit cannot be programmed again before the block is erased. One
+		// that is still erased is used again, as replay stops at the first.
+		j.nextUnit++
 	}
-	j.nextUnit++
-	j.torn = false
-	return nil
+	return err
 }
 
 // check returns ErrInvalidArgument for a record that does not fit in a unit.
@@ -116,31 +113,6 @@ func (j *journal) check(entry journalEntry) error {
 // freeUnits returns how many units the journal has left to append to.
 func (j *journal) freeUnits() int {
 	return j.capacityUnits() - j.nextUnit
-}
-
-// afterFailedWrite decides what a failed write of buf left in its unit. A
-// unit that is still erased is used again, as replay stops at the first
-// erased unit and would lose the records after a gap. A unit programmed in
-// part is skipped, as it cannot be programmed again before the block is
-// erased. A unit that holds buf after all counts as written.
-func (j *journal) afterFailedWrite(block, off int, buf []byte, err error) error {
-	got := make([]byte, len(buf))
-	if readErr := j.dev.ReadAt(block, off, got); readErr != nil {
-		j.broken = errors.Join(err, readErr)
-		return j.broken
-	}
-	switch {
-	case isErased(got, j.dev.EraseValue()):
-		return err
-	case bytes.Equal(got, buf):
-		j.nextUnit++
-		j.torn = false
-		return nil
-	default:
-		j.nextUnit++
-		j.torn = true
-		return err
-	}
 }
 
 // replay reads the journal up to its first erased unit, where the next
@@ -182,6 +154,28 @@ func (j *journal) checkErased() error {
 		if !isErased(buf, j.dev.EraseValue()) {
 			return fmt.Errorf("%w: journal unit %d is programmed after the end of the journal", ErrCorrupt, unit)
 		}
+	}
+	return nil
+}
+
+// checkEnd reports ErrCorrupt if a unit after the end of the journal holds a
+// record: the read that ended the journal was wrong then. Anything else there,
+// a stray bit or what a cut write left, only makes the next write compact, so
+// that no record is appended over it.
+func (j *journal) checkEnd() error {
+	buf := make([]byte, j.writeUnit)
+	for unit := j.nextUnit; unit < j.capacityUnits(); unit++ {
+		block, off := j.location(unit)
+		if err := j.dev.ReadAt(block, off, buf); err != nil {
+			return err
+		}
+		if isErased(buf, j.dev.EraseValue()) {
+			continue
+		}
+		if _, ok := j.decodeUnit(buf); ok {
+			return fmt.Errorf("%w: journal unit %d is in use after the end of the journal", ErrCorrupt, unit)
+		}
+		j.torn = true
 	}
 	return nil
 }

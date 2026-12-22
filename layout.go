@@ -1,6 +1,7 @@
 package scree
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -59,6 +60,25 @@ func unitSize(writeSize int) int {
 	return (superSize + writeSize - 1) / writeSize * writeSize
 }
 
+// programUnit programs an erased unit with buf and reads it back, since NOR
+// flash ignores a program without an error if write enable or block protection
+// is wrong. The error is nil if the unit holds buf, whatever the device said of
+// the write. got is what the unit holds, or nil if it cannot be read.
+func programUnit(dev blkdev.BlockDevice, block, off int, buf []byte) (got []byte, err error) {
+	err = dev.WriteAt(block, off, buf)
+	got = make([]byte, len(buf))
+	if readErr := dev.ReadAt(block, off, got); readErr != nil {
+		return nil, errors.Join(err, fmt.Errorf("read back: %w", readErr))
+	}
+	if bytes.Equal(got, buf) {
+		return got, nil
+	}
+	if err == nil {
+		err = fmt.Errorf("%w: block %d offset %d", errNotWritten, block, off)
+	}
+	return got, err
+}
+
 // checkUnitSize rejects devices whose erase blocks cannot hold a unit.
 func checkUnitSize(dev blkdev.BlockDevice) error {
 	if unitSize(dev.WriteSize()) > dev.BlockSize() {
@@ -114,7 +134,8 @@ func programSuperblock(dev blkdev.BlockDevice, block int, sb superblock) error {
 	binary.LittleEndian.PutUint32(buf[superOffsetJournalBlocks:], sb.JournalBlocks)
 	binary.LittleEndian.PutUint32(buf[superOffsetFlags:], sb.Flags)
 	binary.LittleEndian.PutUint32(buf[superOffsetCRC:], crc32.ChecksumIEEE(buf[:superOffsetCRC]))
-	return dev.WriteAt(block, 0, buf)
+	_, err := programUnit(dev, block, 0, buf)
+	return err
 }
 
 func readSuperblock(dev blkdev.BlockDevice, block int) (superblock, error) {

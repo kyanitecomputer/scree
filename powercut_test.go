@@ -247,7 +247,7 @@ func mountOK(t testing.TB, dev blkdev.BlockDevice) *Store {
 // runCut runs ops on a new store whose flash fails as cut says. After a
 // power loss it checks that the store mounts with the content of the
 // completed operations, or with that of the operation in flight too. After a
-// transient failure the store must go on as if the failed operation had not
+// transient or ignored failure the store must go on as if the failed operation had not
 // been called, and a remount shows the same. In both cases the store must
 // keep working. It reports whether the failure happened.
 func runCut(t testing.TB, journalBlocks int, ops []operation, cut testflash.PowerCut) (fired bool) {
@@ -274,7 +274,7 @@ func runCut(t testing.TB, journalBlocks int, ops []operation, cut testflash.Powe
 			apply(inFlight)
 		case errors.Is(err, ErrNoSpace):
 			// The store is full and refuses the operation, which changes nothing.
-		case err != nil && cut.Transient && !failed:
+		case err != nil && (cut.Transient || cut.Ignored) && !failed:
 			failed = true
 		case err != nil:
 			t.Fatalf("cut %+v: operation %d %+v error = %v", cut, i, o, err)
@@ -400,14 +400,15 @@ func churnOps(n int) []operation {
 }
 
 // cutVariants are the points inside an operation at which a test cuts power,
-// with and without a half programmed byte after them, and with a failure that
-// leaves the power on. They reach into the 12 byte record header, past it,
+// with and without a half programmed byte after them, with a failure that
+// leaves the power on, and with one that the flash does not report. They reach into the 12 byte record header, past it,
 // and the end of programs and of erases.
 var cutVariants = []testflash.PowerCut{
 	{Keep: 0}, {Keep: 1}, {Keep: 12}, {Keep: 13}, {Keep: 100}, {Keep: 255}, {Keep: 2048}, {Keep: 4095},
 	{Keep: 0, Torn: true}, {Keep: 11, Torn: true}, {Keep: 12, Torn: true}, {Keep: 200, Torn: true}, {Keep: 4000, Torn: true},
 	{Keep: 0, Transient: true}, {Keep: 13, Transient: true}, {Keep: 255, Transient: true},
 	{Keep: 4095, Transient: true}, {Keep: 100, Torn: true, Transient: true},
+	{Ignored: true},
 }
 
 // countCompactions runs ops on a store without failures and returns how often
@@ -531,6 +532,9 @@ func TestFormatPowerCut(t *testing.T) {
 			for op := 1; ; op++ {
 				fired := false
 				for _, v := range cutVariants {
+					if v.Ignored {
+						continue // see TestFormatReportsIgnoredPrograms
+					}
 					v.Op = op
 					fired = formatCut(t, populated, v)
 				}
@@ -542,6 +546,18 @@ func TestFormatPowerCut(t *testing.T) {
 	}
 }
 
+func TestFormatReportsIgnoredPrograms(t *testing.T) {
+	// After the erases of the superblocks and the journal come the erase and
+	// the program of each master node, and the programs of the superblocks.
+	for _, op := range []int{8, 10, 11, 12} {
+		flash, dev := testdev.New(t)
+		flash.CutPower(testflash.PowerCut{Op: op, Ignored: true})
+		if err := Format(dev, FormatOptions{}); !errors.Is(err, errNotWritten) {
+			t.Fatalf("Format() with operation %d ignored error = %v, want %v", op, err, errNotWritten)
+		}
+	}
+}
+
 func FuzzPowerCut(f *testing.F) {
 	f.Add([]byte{3, 0, 12, 1, 0, 0, 0, 0, 0, 2, 5, 9, 0, 2, 6, 7, 0})
 	f.Add([]byte{40, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 5, 5, 2, 1, 5, 5})
@@ -549,7 +565,7 @@ func FuzzPowerCut(f *testing.F) {
 		if len(data) < 4 {
 			return
 		}
-		cut := testflash.PowerCut{Op: 1 + int(data[0])%600, Keep: int(data[1]) | int(data[2])<<8, Torn: data[3]&1 != 0, Transient: data[3]&2 != 0}
+		cut := testflash.PowerCut{Op: 1 + int(data[0])%600, Keep: int(data[1]) | int(data[2])<<8, Torn: data[3]&1 != 0, Transient: data[3]&2 != 0, Ignored: data[3]&8 != 0}
 		var ops []operation
 		for rest := data[4:]; len(rest) >= 4 && len(ops) < 300; rest = rest[4:] {
 			ops = append(ops, operation{kind: opKind(rest[0]) % numOpKinds, space: rest[1], a: rest[2], b: rest[3]})

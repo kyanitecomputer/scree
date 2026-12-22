@@ -13,6 +13,7 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
 - Uses an append-only journal with CRC-protected records.
 - Replays journal state after remount, including after an interrupted append: previous entries remain readable, and the next write compacts the journal, which drops the torn unit.
 - Skips a damaged journal record and reports it in `Stats`.
+- Reads back every program, since NOR flash can ignore one without an error, and fails the write if the flash does not hold it.
 - Compacts the journal when it is full: the live state is written into the second of two journal regions and the master node switches to it, so a power loss at any step leaves the old journal. A write that adds data leaves an eighth of the journal free, so that removing data still works on a full store.
 - Survives power loss at any program or erase step, also during `Format`: the power-cut tests cut every flash operation of a scenario at several points and check the remounted content against a model.
 - Supports NOR flash through `blkdev.NewNOR` and the `driver.NORFlash` interface.

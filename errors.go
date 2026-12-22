@@ -35,6 +35,5 @@ var (
 	ErrInvalidArgument = errors.New("scree: invalid argument")
 )
 
-// errUnverified marks a failed write whose outcome could not be read back, so
-// the store cannot tell what the device holds.
-var errUnverified = errors.New("scree: outcome of a failed write unknown")
+// errNotWritten reports a write that the device accepted but does not hold.
+var errNotWritten = errors.New("scree: device does not hold what was written")
