@@ -6,11 +6,17 @@ import (
 	"math"
 )
 
-// replayEntries applies the journal to the in-memory state.
+// replayEntries applies the journal to the in-memory state. A unit without a
+// valid record can only be a write cut short if it is the last one, since the
+// store does not append after one: any other held a record that was damaged.
 func (s *Store) replayEntries() error {
-	entries, _, err := s.journal.replay()
+	entries, bad, err := s.journal.replay()
 	if err != nil {
 		return err
+	}
+	s.damaged, s.torn = bad, s.journal.torn
+	if s.torn {
+		s.damaged--
 	}
 	for _, entry := range entries {
 		if err := s.applyRecord(entry); err != nil {

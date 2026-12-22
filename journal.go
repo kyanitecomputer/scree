@@ -26,6 +26,8 @@ type journal struct {
 	blocks    int
 	writeUnit int
 	nextUnit  int
+	// torn tells that the last unit before nextUnit holds no valid record.
+	torn bool
 	// broken is the error of a write after which the state of its unit
 	// could not be read. The journal refuses appends from then on.
 	broken error
@@ -73,6 +75,7 @@ func (j *journal) erase() error {
 		}
 	}
 	j.nextUnit = 0
+	j.torn = false
 	return nil
 }
 
@@ -98,6 +101,7 @@ func (j *journal) append(entry journalEntry) error {
 		return j.afterFailedWrite(block, off, buf, err)
 	}
 	j.nextUnit++
+	j.torn = false
 	return nil
 }
 
@@ -130,9 +134,11 @@ func (j *journal) afterFailedWrite(block, off int, buf []byte, err error) error 
 		return err
 	case bytes.Equal(got, buf):
 		j.nextUnit++
+		j.torn = false
 		return nil
 	default:
 		j.nextUnit++
+		j.torn = true
 		return err
 	}
 }
@@ -153,6 +159,7 @@ func (j *journal) replay() (entries []journalEntry, bad int, err error) {
 			break
 		}
 		entry, ok := j.decodeUnit(buf)
+		j.torn = !ok
 		if !ok {
 			bad++
 			continue

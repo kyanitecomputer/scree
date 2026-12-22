@@ -12,14 +12,16 @@ import (
 
 // appendRecord appends a record to the journal. If the free space is down to
 // what the type of record may not use, it first compacts the journal, which
-// frees the space of everything the live state no longer needs.
+// frees the space of everything the live state no longer needs. It also
+// compacts instead of appending after a torn unit, so that replay can tell a
+// damaged record from a write that was cut short.
 func (s *Store) appendRecord(typ recordType, data []byte) error {
 	record := journalEntry{Type: typ, Data: data}
 	if err := s.journal.check(record); err != nil {
 		return err
 	}
 	reserve := reservedUnits(typ, s.journal.capacityUnits())
-	if s.journal.freeUnits() > reserve {
+	if s.journal.freeUnits() > reserve && !s.journal.torn {
 		return s.journal.append(record)
 	}
 	if err := s.compact(reserve); err != nil {

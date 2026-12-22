@@ -139,3 +139,74 @@ func FuzzReplay(f *testing.F) {
 		}
 	})
 }
+
+// corruptUnit clears a byte in the data of a journal unit, as bit rot does.
+func corruptUnit(t *testing.T, flash *testflash.NOR, store *Store, unit int) {
+	t.Helper()
+	block, off := store.journal.location(unit)
+	if err := flash.CorruptByte(int64(block*store.dev.BlockSize()+off+journalOffsetData), 0); err != nil {
+		t.Fatalf("CorruptByte() error = %v", err)
+	}
+}
+
+func TestStatsReportDamagedRecords(t *testing.T) {
+	flash, dev := testdev.New(t)
+	if err := Format(dev, FormatOptions{}); err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "accounts")
+	if err := store.PutMeta(ns, "former", []byte("password")); err != nil {
+		t.Fatalf("PutMeta() error = %v", err)
+	}
+	if err := store.DeleteMeta(ns, "former"); err != nil {
+		t.Fatalf("DeleteMeta() error = %v", err)
+	}
+	if err := store.PutMeta(ns, "admin", []byte("password")); err != nil {
+		t.Fatalf("PutMeta() error = %v", err)
+	}
+	if stats := mountOK(t, dev).Stats(); stats.DamagedRecords != 0 || stats.TornRecord {
+		t.Fatalf("Stats() of an intact volume = %+v", stats)
+	}
+
+	corruptUnit(t, flash, store, 2) // the delete
+	damaged := mountOK(t, dev)
+	if stats := damaged.Stats(); stats.DamagedRecords != 1 || stats.TornRecord {
+		t.Fatalf("Stats() with a damaged record = %+v, want 1 damaged", stats)
+	}
+	if err := damaged.compact(1); err != nil {
+		t.Fatalf("compact() error = %v", err)
+	}
+	if stats := damaged.Stats(); stats.DamagedRecords != 1 {
+		t.Fatalf("Stats() after a compaction = %+v, want the damage still reported", stats)
+	}
+	if stats := mountOK(t, dev).Stats(); stats.DamagedRecords != 0 {
+		t.Fatalf("Stats() of the compacted volume = %+v", stats)
+	}
+}
+
+// TestTornWriteIsNotDamage cuts a write short, goes on after a remount and
+// checks that no later mount takes the torn unit for a damaged record.
+func TestTornWriteIsNotDamage(t *testing.T) {
+	flash, dev := testdev.New(t)
+	if err := Format(dev, FormatOptions{}); err != nil {
+		t.Fatalf("Format() error = %v", err)
+	}
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	flash.CutPower(testflash.PowerCut{Op: 1, Keep: 20})
+	if err := store.PutMeta(ns, "key", []byte("torn")); !errors.Is(err, testflash.ErrPowerLost) {
+		t.Fatalf("PutMeta() error = %v, want %v", err, testflash.ErrPowerLost)
+	}
+	flash.PowerOn()
+	store = mountOK(t, dev)
+	if stats := store.Stats(); !stats.TornRecord || stats.DamagedRecords != 0 {
+		t.Fatalf("Stats() after a torn write = %+v, want only a torn record", stats)
+	}
+	if err := store.PutMeta(ns, "key", []byte("value")); err != nil {
+		t.Fatalf("PutMeta() after a torn write error = %v", err)
+	}
+	if stats := mountOK(t, dev).Stats(); stats.TornRecord || stats.DamagedRecords != 0 || stats.Compactions != 1 {
+		t.Fatalf("Stats() after the next write = %+v, want the torn record compacted away", stats)
+	}
+}

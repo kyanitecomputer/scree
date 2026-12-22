@@ -20,6 +20,8 @@ type Store struct {
 	nextNS     NamespaceID
 	logs       map[NamespaceID]*entryLog
 	meta       map[NamespaceID]map[string][]byte
+	damaged    int
+	torn       bool
 	readOnly   bool
 	closed     bool
 }
@@ -119,6 +121,8 @@ func (s *Store) Stats() StoreStats {
 		JournalUnits:     s.journal.capacityUnits(),
 		JournalUsedUnits: s.journal.nextUnit,
 		Compactions:      s.master.Sequence,
+		DamagedRecords:   s.damaged,
+		TornRecord:       s.torn,
 	}
 }
 
@@ -137,6 +141,18 @@ type StoreStats struct {
 	// Compactions is how often the journal moved to the other region since
 	// the volume was formatted.
 	Compactions uint64
+
+	// DamagedRecords is how many records Mount found damaged and skipped.
+	// Each is a lost change: data that is gone or, if it was a removal, back.
+	// The next compaction erases the evidence, so a caller should log it. A
+	// volume last written by a version that appended after a write cut short
+	// counts those writes too, until it compacts.
+	DamagedRecords int
+
+	// TornRecord tells that Mount found no valid record in the last unit of
+	// the journal. That is what a write cut short by power loss leaves, which
+	// loses nothing that was stored; damage to the last record looks the same.
+	TornRecord bool
 }
 
 // Close syncs the device and closes the store, whose methods then return
