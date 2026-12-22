@@ -35,8 +35,7 @@ func (s *Store) appendRecord(typ recordType, data []byte) error {
 // reservedUnits returns how many units of a journal of capacity units a
 // record of type typ may not take. A record that removes data may take any,
 // so that a full store can always free space. One that adds data leaves an
-// eighth, or a store that is nearly full would compact, and erase half the
-// flash, for every record.
+// eighth.
 func reservedUnits(typ recordType, capacity int) int {
 	switch typ {
 	case recordEntryRemove, recordNamespaceDelete, recordMetaDelete, recordNamespacePurge,
@@ -44,6 +43,34 @@ func reservedUnits(typ recordType, capacity int) int {
 		return 0
 	}
 	return max(1, capacity/8)
+}
+
+// appendGrowing appends a record that adds to the live state instead of
+// replacing a part of it. It refuses more live records than leave a compaction
+// a sixteenth of the journal to free: up to the limit of the space alone, each
+// write to a nearly full store would compact, and erase half the flash.
+func (s *Store) appendGrowing(typ recordType, data []byte) error {
+	capacity := s.journal.capacityUnits()
+	if s.liveRecords() >= capacity-reservedUnits(typ, capacity)-max(1, capacity/16) {
+		return ErrNoSpace
+	}
+	return s.appendRecord(typ, data)
+}
+
+// liveRecords returns how many records snapshot returns.
+func (s *Store) liveRecords() int {
+	n := len(s.namespaces)
+	if _, ok := s.namespaces[s.nextNS-1]; !ok && s.nextNS > 1 {
+		n++
+	}
+	for id := range s.namespaces {
+		log := s.logs[id]
+		n += len(s.meta[id]) + log.len()
+		if _, ok := log.get(log.lastSeq()); !ok && log.lastSeq() > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // compact moves the live state into the other journal region and makes that

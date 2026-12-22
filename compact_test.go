@@ -105,8 +105,9 @@ func TestCompactionNoSpace(t *testing.T) {
 		}
 		appended++
 	}
-	// The namespace takes a unit and the entries all but an eighth.
-	if want := journalUnits - 1 - journalUnits/8; appended != want {
+	// The namespace takes a unit and the entries all but an eighth, which
+	// removals may use, and a sixteenth, which a compaction frees.
+	if want := journalUnits - 1 - journalUnits/8 - journalUnits/16; appended != want {
 		t.Fatalf("Append() stored %d entries before it ran out of space, want %d", appended, want)
 	}
 
@@ -248,5 +249,138 @@ func TestIgnoredEraseDoesNotRestoreOldRecords(t *testing.T) {
 	}
 	if _, err := mountOK(t, dev).GetMeta(ns, "former"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetMeta(former) after a remount error = %v, want %v", err, ErrNotFound)
+	}
+}
+
+// TestFullStoreCompactsRarely fills a store and then only replaces values.
+func TestFullStoreCompactsRarely(t *testing.T) {
+	dev := newFormattedDevice(t, FormatOptions{JournalBlocks: 12})
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	keys := 0
+	for ; ; keys++ {
+		err := store.PutMeta(ns, fmt.Sprint(keys), []byte("first"))
+		if errors.Is(err, ErrNoSpace) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("PutMeta(%d) error = %v", keys, err)
+		}
+	}
+	const writes = 200
+	before := store.Stats()
+	for i := range writes {
+		if err := store.PutMeta(ns, fmt.Sprint(i%keys), fmt.Appendf(nil, "value %d", i)); err != nil {
+			t.Fatalf("PutMeta() of an existing key error = %v", err)
+		}
+	}
+	gain := before.JournalUnits / 16
+	if got := store.Stats().Compactions - before.Compactions; got > uint64(writes/gain+1) {
+		t.Fatalf("%d writes to a store with %d of %d units live compacted %d times, want one in %d",
+			writes, keys+1, before.JournalUnits, got, gain)
+	}
+}
+
+// TestOverfullStoreStaysWritable fills a store past the limit for new data, as
+// earlier versions allowed. Its values can still be replaced and removed.
+func TestOverfullStoreStaysWritable(t *testing.T) {
+	store := mountOK(t, newFormattedDevice(t, FormatOptions{}))
+	ns := createNamespace(t, store, "config")
+	const keys = journalUnits - journalUnits/8 - 2
+	for i := range keys {
+		record, err := encodeMetaRecord(ns, fmt.Sprint(i), nil)
+		if err != nil {
+			t.Fatalf("encodeMetaRecord() error = %v", err)
+		}
+		if err := store.appendRecord(recordMetaPut, record); err != nil {
+			t.Fatalf("appendRecord(%d) error = %v", i, err)
+		}
+		store.applyMetaPut(ns, fmt.Sprint(i), nil)
+	}
+	if err := store.PutMeta(ns, "new", nil); !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("PutMeta() of a new key error = %v, want %v", err, ErrNoSpace)
+	}
+	for i := range 3 * journalUnits {
+		if err := store.PutMeta(ns, "0", []byte{byte(i)}); err != nil {
+			t.Fatalf("PutMeta() of an existing key error = %v", err)
+		}
+	}
+	for i := range keys {
+		if err := store.DeleteMeta(ns, fmt.Sprint(i)); err != nil {
+			t.Fatalf("DeleteMeta(%d) error = %v", i, err)
+		}
+	}
+}
+
+func TestLiveRecordsCountsSnapshot(t *testing.T) {
+	for seed := range uint64(20) {
+		store := mountOK(t, newFormattedDevice(t, FormatOptions{JournalBlocks: 12}))
+		want := newModel()
+		for _, o := range randomOps(seed, 60) {
+			call, apply := o.resolve(want)
+			if call == nil {
+				continue
+			}
+			if err := call(store); err != nil {
+				t.Fatalf("operation %+v error = %v", o, err)
+			}
+			apply(want)
+			records, err := store.snapshot()
+			if err != nil {
+				t.Fatalf("snapshot() error = %v", err)
+			}
+			if got := store.liveRecords(); got != len(records) {
+				t.Fatalf("seed %d: liveRecords() after %+v = %d, snapshot() has %d", seed, o, got, len(records))
+			}
+		}
+	}
+}
+
+func TestUnchangedMetaWritesNothing(t *testing.T) {
+	dev := newFormattedDevice(t, FormatOptions{})
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "config")
+	if err := store.PutMeta(ns, "empty", nil); err != nil {
+		t.Fatalf("PutMeta() error = %v", err)
+	}
+	used := store.Stats().JournalUsedUnits
+	if err := store.PutMeta(ns, "empty", []byte{}); err != nil {
+		t.Fatalf("PutMeta() of the same value error = %v", err)
+	}
+	if err := store.DeleteMeta(ns, "missing"); err != nil {
+		t.Fatalf("DeleteMeta() of a missing key error = %v", err)
+	}
+	if got := store.Stats().JournalUsedUnits; got != used {
+		t.Fatalf("writes that change nothing took %d units", got-used)
+	}
+
+	// The flash has a key that the store does not know of, since it could not
+	// read back the write. Deleting it must reach the flash.
+	store.journal.dev = failingReadBackDevice{dev, journalStart, new(bool)}
+	if err := store.PutMeta(ns, "missing", nil); !errors.Is(err, errTestIO) {
+		t.Fatalf("PutMeta() that does not read back error = %v, want %v", err, errTestIO)
+	}
+	store.journal.dev = dev
+	if _, err := mountOK(t, dev).GetMeta(ns, "missing"); err != nil {
+		t.Fatalf("GetMeta() from flash error = %v, want the key there", err)
+	}
+	if err := store.DeleteMeta(ns, "missing"); err != nil {
+		t.Fatalf("DeleteMeta() error = %v", err)
+	}
+	if _, err := mountOK(t, dev).GetMeta(ns, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetMeta() of the deleted key from flash error = %v, want %v", err, ErrNotFound)
+	}
+
+	// The same for a value: the store has the old one, the flash the new one.
+	store.journal.dev = failingReadBackDevice{dev, store.journal.start, new(bool)}
+	if err := store.PutMeta(ns, "empty", []byte("new")); !errors.Is(err, errTestIO) {
+		t.Fatalf("PutMeta() that does not read back error = %v, want %v", err, errTestIO)
+	}
+	store.journal.dev = dev
+	if err := store.PutMeta(ns, "empty", nil); err != nil {
+		t.Fatalf("PutMeta() of the old value error = %v", err)
+	}
+	if got, err := mountOK(t, dev).GetMeta(ns, "empty"); err != nil || len(got) != 0 {
+		t.Fatalf("GetMeta() of the old value from flash = %q, %v, want it empty", got, err)
 	}
 }

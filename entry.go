@@ -73,7 +73,7 @@ func (s *Store) Append(ns NamespaceID, entry *Entry) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := s.appendRecord(recordEntry, data); err != nil {
+	if err := s.appendGrowing(recordEntry, data); err != nil {
 		return 0, err
 	}
 	s.applyEntry(record)
