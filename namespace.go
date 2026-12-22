@@ -37,7 +37,7 @@ func (s *Store) CreateNamespace(name string) (NamespaceID, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := s.appendRecord(recordNamespaceCreate, data); err != nil {
+	if err := s.appendGrowing(recordNamespaceCreate, data); err != nil {
 		return 0, err
 	}
 	s.applyNamespaceCreate(id, name)

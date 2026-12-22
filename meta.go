@@ -7,7 +7,8 @@ import (
 	"slices"
 )
 
-// PutMeta stores metadata for a namespace.
+// PutMeta stores metadata for a namespace. It writes nothing if key already
+// has the value data.
 func (s *Store) PutMeta(ns NamespaceID, key string, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -27,7 +28,15 @@ func (s *Store) PutMeta(ns NamespaceID, key string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := s.appendRecord(recordMetaPut, record); err != nil {
+	write := s.appendGrowing
+	if old, ok := s.meta[ns][key]; ok {
+		// After a failed write the flash may hold another value.
+		if bytes.Equal(old, data) && !s.journal.torn {
+			return nil
+		}
+		write = s.appendRecord
+	}
+	if err := write(recordMetaPut, record); err != nil {
 		return err
 	}
 	s.applyMetaPut(ns, key, data)
@@ -68,7 +77,8 @@ func (s *Store) MetaKeys(ns NamespaceID) ([]string, error) {
 	return keys, nil
 }
 
-// DeleteMeta removes metadata from a namespace.
+// DeleteMeta removes metadata from a namespace. It writes nothing if there is
+// no such key.
 func (s *Store) DeleteMeta(ns NamespaceID, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -83,6 +93,10 @@ func (s *Store) DeleteMeta(ns NamespaceID, key string) error {
 	}
 	if err := s.checkNamespace(ns); err != nil {
 		return err
+	}
+	// After a failed write the flash may hold a key that the store does not.
+	if _, ok := s.meta[ns][key]; !ok && !s.journal.torn {
+		return nil
 	}
 	record, err := encodeMetaRecord(ns, key, nil)
 	if err != nil {

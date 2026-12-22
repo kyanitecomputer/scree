@@ -14,7 +14,7 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
 - Replays journal state after remount, including after an interrupted append: previous entries remain readable, and the next write compacts the journal, which drops the torn unit.
 - Skips a damaged journal record and reports it in `Stats`.
 - Reads back every program, since NOR flash can ignore one without an error, and fails the write if the flash does not hold it.
-- Compacts the journal when it is full: the live state is written into the second of two journal regions and the master node switches to it, so a power loss at any step leaves the old journal. A write that adds data leaves an eighth of the journal free, so that removing data still works on a full store.
+- Compacts the journal when it is full: the live state is written into the second of two journal regions and the master node switches to it, so a power loss at any step leaves the old journal. A write that adds data leaves an eighth of the journal free, so that removing data still works on a full store, and a sixteenth more is never taken by live data, so that a compaction always frees that much.
 - Survives power loss at any program or erase step, also during `Format`: the power-cut tests cut every flash operation of a scenario at several points and check the remounted content against a model.
 - Supports NOR flash through `blkdev.NewNOR` and the `driver.NORFlash` interface.
 - Provides an in-memory NOR flash implementation for tests under `internal/testflash`.
@@ -33,7 +33,7 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
   - purge entries up to a sequence
   - set the last sequence, which skips sequences ahead or truncates the entries after it
   - persist removals and purges across remounts
-- Stores namespace metadata with put/get/delete operations.
+- Stores namespace metadata with put/get/delete operations. Putting the value a key already has and deleting a missing key write nothing.
 - Supports read-only mounts that reject write operations.
 - Is safe for concurrent use; `Close` syncs the device and ends the store.
 - Verifies persistent metadata, reports journal units without a valid record, and optionally decodes every journal record.
