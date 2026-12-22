@@ -148,23 +148,29 @@ func TestReservedUnits(t *testing.T) {
 }
 
 func TestCompactionFailureLeavesJournal(t *testing.T) {
-	flash, dev := testdev.New(t)
-	if err := Format(dev, FormatOptions{}); err != nil {
-		t.Fatalf("Format() error = %v", err)
-	}
-	store := mountOK(t, dev)
-	ns := createNamespace(t, store, "config")
-	fillJournal(t, store, ns)
-	want := dump(t, store)
-	// The next write compacts: two block erases, two snapshot records, the
-	// erase and the write of the master node.
-	for op := 1; op <= 6; op++ {
+	// The write compacts: two block erases, two snapshot records, and the
+	// erase and the write of either master node.
+	for op := 1; op <= 8; op++ {
+		flash, dev := testdev.New(t)
+		if err := Format(dev, FormatOptions{}); err != nil {
+			t.Fatalf("Format() error = %v", err)
+		}
+		store := mountOK(t, dev)
+		ns := createNamespace(t, store, "config")
+		fillJournal(t, store, ns)
+		want := dump(t, store)
 		flash.CutPower(testflash.PowerCut{Op: op, Transient: true})
 		if err := store.PutMeta(ns, "key", []byte("late")); err == nil {
 			t.Fatalf("PutMeta() with operation %d failing error = nil", op)
 		}
 		if got := dump(t, store); !got.sameContent(want) {
 			t.Fatalf("content after a failed compaction at operation %d differs\ngot:%s\nwant:%s", op, got.describe(), want.describe())
+		}
+		if err := store.PutMeta(ns, "key", []byte("again")); err != nil {
+			t.Fatalf("PutMeta() after operation %d failed error = %v", op, err)
+		}
+		if err := store.Verify(VerifyOptions{CheckData: true}); err != nil {
+			t.Fatalf("Verify() after operation %d failed error = %v", op, err)
 		}
 	}
 }

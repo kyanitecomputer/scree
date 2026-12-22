@@ -14,6 +14,8 @@ type Store struct {
 	super      superblock
 	master     masterNode
 	masterSlot int
+	// copied tells that both superblocks and both master nodes are current.
+	copied     bool
 	journal    *journal
 	namespaces map[NamespaceID]string
 	nsByName   map[string]NamespaceID

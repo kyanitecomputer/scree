@@ -20,6 +20,9 @@ func (s *Store) appendRecord(typ recordType, data []byte) error {
 	if err := s.journal.check(record); err != nil {
 		return err
 	}
+	if err := s.restoreCopies(); err != nil {
+		return err
+	}
 	reserve := reservedUnits(typ, s.journal.capacityUnits())
 	if s.journal.freeUnits() > reserve && !s.journal.torn {
 		return s.journal.append(record)
@@ -46,11 +49,14 @@ func reservedUnits(typ recordType, capacity int) int {
 
 // compact moves the live state into the other journal region and makes that
 // the journal, with reserve units and one more free. The old region stays
-// valid until the master node commit, so a power loss or failure at any step
-// leaves the journal as it was.
+// valid until the master node commit, so a power loss or failure up to there
+// leaves the journal as it was. An error after the commit comes from the
+// second copy of the master node, which the next change writes again.
 func (s *Store) compact(reserve int) error {
-	if s.journal.broken != nil {
-		return s.journal.broken
+	// The commit erases one master node, so check that the other still reads.
+	s.copied = false
+	if err := s.restoreCopies(); err != nil {
+		return err
 	}
 	records, err := s.snapshot()
 	if err != nil {
@@ -74,6 +80,7 @@ func (s *Store) compact(reserve int) error {
 	master := s.master
 	master.Sequence++
 	master.Region = 1 - master.Region
+	s.copied = false
 	slot, err := commitMaster(s.dev, s.masterSlot, master)
 	if err != nil {
 		if errors.Is(err, errUnverified) {
@@ -82,7 +89,7 @@ func (s *Store) compact(reserve int) error {
 		return err
 	}
 	s.journal, s.master, s.masterSlot = next, master, slot
-	return nil
+	return s.restoreCopies()
 }
 
 // snapshot returns the records that rebuild the live state: the namespaces,
