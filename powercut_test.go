@@ -296,6 +296,9 @@ func runCut(t testing.TB, journalBlocks int, ops []operation, cut testflash.Powe
 
 	flash.PowerOn()
 	store = mountOK(t, dev)
+	if n := store.Stats().DamagedRecords; n != 0 {
+		t.Fatalf("cut %+v: Mount() found %d damaged records, want the cut told from damage", cut, n)
+	}
 	got := dump(t, store)
 	switch {
 	case got.sameContent(want):
@@ -310,7 +313,11 @@ func runCut(t testing.TB, journalBlocks int, ops []operation, cut testflash.Powe
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	got = dump(t, mountOK(t, dev))
+	store = mountOK(t, dev)
+	if stats := store.Stats(); stats.DamagedRecords != 0 {
+		t.Fatalf("cut %+v: Mount() after resuming found %d damaged records", cut, stats.DamagedRecords)
+	}
+	got = dump(t, store)
 	if !got.sameContent(want) {
 		t.Fatalf("cut %+v: content after resuming and remounting differs\ngot:%s\nwant:%s", cut, got.describe(), want.describe())
 	}
