@@ -96,3 +96,35 @@ func TestEntryLogHighestSequence(t *testing.T) {
 		t.Fatal("ascending() does not end")
 	}
 }
+
+func TestEntryLogBetween(t *testing.T) {
+	const far = uint64(1) << 60
+	l := newTestLog(3, 4, 6, far, far+1, math.MaxUint64)
+	tests := []struct {
+		first, last uint64
+		want        []uint64
+	}{
+		{first: 0, last: math.MaxUint64, want: []uint64{3, 4, 6, far, far + 1, math.MaxUint64}},
+		{first: 4, last: far, want: []uint64{4, 6, far}},
+		{first: 5, last: 5},
+		{first: 7, last: far - 1},
+		{first: 6, last: 4},
+		{first: 0, last: 0},
+		{first: math.MaxUint64, last: math.MaxUint64, want: []uint64{math.MaxUint64}},
+	}
+	for _, tt := range tests {
+		for _, backward := range []bool{false, true} {
+			want := slices.Clone(tt.want)
+			if backward {
+				slices.Reverse(want)
+			}
+			var got []uint64
+			for entry := range l.between(tt.first, tt.last, backward) {
+				got = append(got, entry.Sequence)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("between(%d, %d, backward %v) = %v, want %v", tt.first, tt.last, backward, got, want)
+			}
+		}
+	}
+}

@@ -32,6 +32,9 @@ type Options struct {
 // Register registers a Scree-backed StreamStore provider with NATS.
 func Register(storage server.StorageType, name string, provider Provider) error {
 	return server.RegisterStreamStoreProvider(storage, name, func(cfg server.StreamStoreConfig) (server.StreamStore, error) {
+		if err := checkConfig(cfg.StreamConfig); err != nil {
+			return nil, err
+		}
 		opts, err := provider(cfg)
 		if err != nil {
 			return nil, err
@@ -54,6 +57,25 @@ func Register(storage server.StorageType, name string, provider Provider) error 
 		}
 		return &streamStore{storage: storage, store: store, ns: ns}, nil
 	})
+}
+
+// checkConfig refuses a stream that relies on what the store does not do.
+func checkConfig(cfg *server.StreamConfig) error {
+	if cfg != nil && cfg.AllowMsgTTL {
+		return errors.New("jetstream: scree stores do not expire messages by TTL")
+	}
+	return nil
+}
+
+// storeErr returns the error that the server knows for an error of the store.
+func storeErr(err error) error {
+	switch {
+	case errors.Is(err, scree.ErrNotFound):
+		return server.ErrStoreMsgNotFound
+	case errors.Is(err, scree.ErrClosed):
+		return server.ErrStoreClosed
+	}
+	return err
 }
 
 // streamNamespace returns the namespace of a stream, which it creates if
@@ -92,7 +114,7 @@ func (s *streamStore) StoreMsg(subject string, hdr, msg []byte, ttl int64) (uint
 	cb := s.updates
 	s.mu.Unlock()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, storeErr(err)
 	}
 	if cb != nil {
 		cb(1, int64(len(hdr)+len(msg)), seq, subject)
@@ -111,7 +133,7 @@ func (s *streamStore) StoreRawMsg(subject string, hdr, msg []byte, seq uint64, t
 	cb := s.updates
 	s.mu.Unlock()
 	if err != nil {
-		return err
+		return storeErr(err)
 	}
 	if cb != nil {
 		cb(1, int64(len(hdr)+len(msg)), seq, subject)
@@ -119,12 +141,18 @@ func (s *streamStore) StoreRawMsg(subject string, hdr, msg []byte, seq uint64, t
 	return nil
 }
 
+// errNoSequences reports a stream that got to the highest sequence.
+var errNoSequences = errors.New("jetstream: no sequences left in the stream")
+
 // nextSeq checks that seq is the next sequence, or returns it for a zero
 // seq. s.mu must be held.
 func (s *streamStore) nextSeq(seq uint64) (uint64, error) {
 	next := s.lastSeq() + 1
 	if seq != next && seq != 0 {
 		return 0, server.ErrSequenceMismatch
+	}
+	if next == 0 {
+		return 0, errNoSequences
 	}
 	return next, nil
 }
@@ -143,6 +171,9 @@ func (s *streamStore) SkipMsg(seq uint64) (uint64, error) {
 	seq, err := s.nextSeq(seq)
 	if err != nil {
 		return 0, err
+	}
+	if seq == math.MaxUint64 {
+		return 0, errNoSequences
 	}
 	if _, err := s.store.SetLastSequence(s.ns, seq); err != nil {
 		return 0, err
@@ -163,6 +194,9 @@ func (s *streamStore) SkipMsgs(seq uint64, num uint64) error {
 	if err != nil || num == 0 {
 		return err
 	}
+	if num > math.MaxUint64-seq { // one is left for the next message
+		return errNoSequences
+	}
 	_, err = s.store.SetLastSequence(s.ns, seq+num-1)
 	return err
 }
@@ -171,9 +205,9 @@ func (s *streamStore) FlushAllPending() error { return s.store.Sync() }
 func (s *streamStore) LoadMsg(seq uint64, sm *server.StoreMsg) (*server.StoreMsg, error) {
 	entry, err := s.store.LoadEntry(s.ns, seq)
 	if err != nil {
-		return nil, server.ErrStoreMsgNotFound
+		return nil, storeErr(err)
 	}
-	return setMsg(sm, entry), nil
+	return setMsg(sm, *entry), nil
 }
 
 // LoadNextMsg loads the first message from start on whose subject matches
@@ -187,23 +221,40 @@ func (s *streamStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, sm *
 }
 
 func (s *streamStore) loadNext(match func(string) bool, start uint64, sm *server.StoreMsg) (*server.StoreMsg, uint64, error) {
-	for entry := range s.entries(start, math.MaxUint64) {
-		if match(entry.Subject) {
-			return setMsg(sm, entry), entry.Sequence, nil
-		}
+	found, err := s.find(start, math.MaxUint64, false, match, sm)
+	if err != nil {
+		return nil, 0, err
 	}
-	return nil, s.lastSeq(), server.ErrStoreEOF
+	if found == nil {
+		return nil, s.lastSeq(), server.ErrStoreEOF
+	}
+	return found, found.Sequence(), nil
+}
+
+// find sets sm to the first message, or the last if backward, from sequence
+// first to last whose subject match selects. It returns nil if there is none.
+func (s *streamStore) find(first, last uint64, backward bool, match func(string) bool, sm *server.StoreMsg) (*server.StoreMsg, error) {
+	var found *server.StoreMsg
+	err := s.store.WalkEntries(s.ns, first, last, backward, func(entry scree.StoredEntry) bool {
+		if match(entry.Subject) {
+			found = setMsg(sm, entry)
+		}
+		return found == nil
+	})
+	return found, storeErr(err)
 }
 
 // LoadLastMsg loads the last message whose subject matches subject, which
 // may have wildcards.
 func (s *streamStore) LoadLastMsg(subject string, sm *server.StoreMsg) (*server.StoreMsg, error) {
-	for entry := range s.entriesBackward(math.MaxUint64, 0) {
-		if subjectMatches(entry.Subject, subject) {
-			return setMsg(sm, entry), nil
-		}
+	found, err := s.find(0, math.MaxUint64, true, filterMatcher(subject), sm)
+	if err != nil {
+		return nil, err
 	}
-	return nil, server.ErrStoreMsgNotFound
+	if found == nil {
+		return nil, server.ErrStoreMsgNotFound
+	}
+	return found, nil
 }
 
 func (s *streamStore) LoadLastSeq(subject string) (uint64, error) {
@@ -225,17 +276,19 @@ func (s *streamStore) LoadPrevMsgMulti(sl *gsl.SimpleSublist, start uint64, sm *
 }
 
 func (s *streamStore) loadPrev(match func(string) bool, start uint64, sm *server.StoreMsg) (*server.StoreMsg, uint64, error) {
-	for entry := range s.entriesBackward(start, 0) {
-		if match(entry.Subject) {
-			return setMsg(sm, entry), entry.Sequence, nil
-		}
+	found, err := s.find(0, start, true, match, sm)
+	if err != nil {
+		return nil, 0, err
 	}
-	first, _ := s.store.FirstSequence(s.ns)
-	return nil, first, server.ErrStoreEOF
+	if found == nil {
+		first, _ := s.store.FirstSequence(s.ns)
+		return nil, first, server.ErrStoreEOF
+	}
+	return found, found.Sequence(), nil
 }
 
 // setMsg sets sm, or a new message if it is nil, to entry and returns it.
-func setMsg(sm *server.StoreMsg, entry *scree.StoredEntry) *server.StoreMsg {
+func setMsg(sm *server.StoreMsg, entry scree.StoredEntry) *server.StoreMsg {
 	if sm == nil {
 		sm = &server.StoreMsg{}
 	}
@@ -249,7 +302,7 @@ func (s *streamStore) RemoveMsg(seq uint64) (bool, error) {
 	cb := s.removes
 	s.mu.Unlock()
 	if err != nil {
-		return false, err
+		return false, storeErr(err)
 	}
 	if cb != nil {
 		cb(seq)
@@ -295,7 +348,7 @@ func (s *streamStore) PurgeEx(subject string, seq, keep uint64) (uint64, error) 
 		subject = fwcs
 	}
 	s.mu.Lock()
-	var matching []*scree.StoredEntry
+	var matching []scree.StoredEntry
 	for entry := range s.entries(0, math.MaxUint64) {
 		if subjectMatches(entry.Subject, subject) {
 			matching = append(matching, entry)
@@ -373,37 +426,11 @@ func (s *streamStore) bytes(start, end uint64) uint64 {
 	return n
 }
 
-// entries yields the stream's entries from start to end, in order.
-func (s *streamStore) entries(start, end uint64) iter.Seq[*scree.StoredEntry] {
-	return func(yield func(*scree.StoredEntry) bool) {
-		first, err := s.store.FirstSequence(s.ns)
-		if err != nil {
-			return
-		}
-		start, end = max(start, first), min(end, s.lastSeq())
-		for seq := start; seq <= end && seq != 0; seq++ {
-			entry, err := s.store.LoadEntry(s.ns, seq)
-			if err == nil && !yield(entry) {
-				return
-			}
-		}
-	}
-}
-
-// entriesBackward yields the stream's entries from start down to end.
-func (s *streamStore) entriesBackward(start, end uint64) iter.Seq[*scree.StoredEntry] {
-	return func(yield func(*scree.StoredEntry) bool) {
-		first, err := s.store.FirstSequence(s.ns)
-		if err != nil {
-			return
-		}
-		start, end = min(start, s.lastSeq()), max(end, first)
-		for seq := start; seq >= end && seq != 0; seq-- {
-			entry, err := s.store.LoadEntry(s.ns, seq)
-			if err == nil && !yield(entry) {
-				return
-			}
-		}
+// entries yields the stream's entries from start to end, in order. The store
+// is locked meanwhile, see [scree.Store.WalkEntries].
+func (s *streamStore) entries(start, end uint64) iter.Seq[scree.StoredEntry] {
+	return func(yield func(scree.StoredEntry) bool) {
+		_ = s.store.WalkEntries(s.ns, start, end, false, yield)
 	}
 }
 
@@ -417,7 +444,7 @@ func subjectMatches(subject, filter string) bool {
 }
 
 // msgSize returns the bytes a message counts for.
-func msgSize(entry *scree.StoredEntry) uint64 {
+func msgSize(entry scree.StoredEntry) uint64 {
 	return uint64(len(entry.Header) + len(entry.Payload))
 }
 
@@ -549,7 +576,7 @@ func (s *streamStore) MultiLastMsgs(filters []string, minSeq, maxSeq uint64, max
 func (s *streamStore) SubjectForSeq(seq uint64) (string, error) {
 	e, err := s.store.LoadEntry(s.ns, seq)
 	if err != nil {
-		return "", server.ErrStoreMsgNotFound
+		return "", storeErr(err)
 	}
 	return e.Subject, nil
 }
@@ -566,6 +593,8 @@ func (s *streamStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPe
 }
 
 func (s *streamStore) numPending(sseq uint64, match func(string) bool, lastPerSubject bool) (uint64, uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	states := s.subjectStates(sseq, match)
 	if lastPerSubject {
 		return uint64(len(states)), s.lastSeq(), nil
@@ -585,9 +614,16 @@ func (s *streamStore) FastState(st *server.StreamState) {
 	*st = s.state(false)
 }
 
-// state returns the state of the stream, with the list of interior deletes
-// if withDeleted.
+// maxDeleted is how many interior deletes the state of a stream lists. A
+// client or a mirror can skip any number of sequences with one request, and
+// each would take 8 bytes of memory.
+const maxDeleted = 1 << 16
+
+// state returns the state of the stream, with the list of the first maxDeleted
+// interior deletes if withDeleted. NumDeleted counts all of them.
 func (s *streamStore) state(withDeleted bool) server.StreamState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var st server.StreamState
 	st.LastSeq = s.lastSeq()
 	subjects := make(map[string]struct{})
@@ -597,7 +633,7 @@ func (s *streamStore) state(withDeleted bool) server.StreamState {
 			st.FirstSeq = entry.Sequence
 			st.FirstTime = time.Unix(0, entry.Timestamp).UTC()
 		} else if withDeleted {
-			for seq := next; seq < entry.Sequence; seq++ {
+			for seq := next; seq < entry.Sequence && len(st.Deleted) < maxDeleted; seq++ {
 				st.Deleted = append(st.Deleted, seq)
 			}
 		}
@@ -612,15 +648,13 @@ func (s *streamStore) state(withDeleted bool) server.StreamState {
 			st.FirstSeq = st.LastSeq + 1
 		}
 	} else {
-		st.NumDeleted = int(st.LastSeq - st.FirstSeq + 1 - st.Msgs)
-		for seq := next; withDeleted && seq <= st.LastSeq; seq++ {
+		st.NumDeleted = int(min(st.LastSeq-st.FirstSeq+1-st.Msgs, math.MaxInt))
+		for seq := next; withDeleted && seq <= st.LastSeq && seq != 0 && len(st.Deleted) < maxDeleted; seq++ {
 			st.Deleted = append(st.Deleted, seq)
 		}
 	}
 	st.NumSubjects = len(subjects)
-	s.mu.RLock()
 	st.Consumers = len(s.consumers)
-	s.mu.RUnlock()
 	return st
 }
 
@@ -664,7 +698,7 @@ func (s *streamStore) RegisterStorageRemoveMsg(cb server.StorageRemoveMsgHandler
 // with delete markers nor runs message schedules, which hand messages back to
 // the stream through it.
 func (s *streamStore) RegisterProcessJetStreamMsg(cb server.ProcessJetStreamMsgHandler) {}
-func (s *streamStore) UpdateConfig(cfg *server.StreamConfig) error                      { return nil }
+func (s *streamStore) UpdateConfig(cfg *server.StreamConfig) error                      { return checkConfig(cfg) }
 
 // Delete removes the stream's namespace and stops the store.
 func (s *streamStore) Delete(inline bool) error {
@@ -755,21 +789,81 @@ func (c *consumerStore) HasState() bool {
 	defer c.mu.Unlock()
 	return c.state.Delivered.Stream != 0 || c.state.AckFloor.Stream != 0
 }
+
+// UpdateDelivered records the delivery dseq of message sseq, its dc-th, which
+// is pending until its ack unless the consumer takes none.
 func (c *consumerStore) UpdateDelivered(dseq, sseq, dc uint64, ts int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.state.Delivered.Consumer = dseq
-	c.state.Delivered.Stream = sseq
+	st := &c.state
+	first := sseq > st.Delivered.Stream
+	st.Delivered.Consumer = max(st.Delivered.Consumer, dseq)
+	st.Delivered.Stream = max(st.Delivered.Stream, sseq)
+	if c.cfg.AckPolicy == server.AckNone {
+		st.AckFloor = st.Delivered
+		return nil
+	}
+	if first {
+		if st.Pending == nil {
+			st.Pending = make(map[uint64]*server.Pending)
+		}
+		st.Pending[sseq] = &server.Pending{Sequence: dseq, Timestamp: ts}
+	} else if p := st.Pending[sseq]; p != nil {
+		p.Timestamp = ts
+	}
+	if dc > 1 {
+		if st.Redelivered == nil {
+			st.Redelivered = make(map[uint64]uint64)
+		}
+		st.Redelivered[sseq] = max(st.Redelivered[sseq], dc-1)
+		if c.cfg.MaxDeliver > 0 && dc > uint64(c.cfg.MaxDeliver) {
+			delete(st.Pending, sseq)
+		}
+	}
 	return nil
 }
+
+// UpdateAcks records the ack of message sseq, and of those before it if the
+// consumer acks all, unless explicit. The floor moves up to the first message
+// that is still pending.
 func (c *consumerStore) UpdateAcks(dseq, sseq uint64, explicit bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.state.AckFloor.Consumer = dseq
-	c.state.AckFloor.Stream = sseq
+	if c.cfg.AckPolicy == server.AckNone {
+		return server.ErrNoAckPolicy
+	}
+	st := &c.state
+	delete(st.Redelivered, sseq)
+	if sseq <= st.AckFloor.Stream {
+		return nil
+	}
+	if st.Pending[sseq] == nil {
+		return server.ErrStoreMsgNotFound
+	}
+	all := !explicit && (c.cfg.AckPolicy == server.AckAll || c.cfg.AckPolicy == server.AckFlowControl)
+	var lowest uint64
+	for seq := range st.Pending {
+		switch {
+		case seq == sseq || all && seq < sseq:
+			delete(st.Pending, seq)
+			delete(st.Redelivered, seq)
+		case lowest == 0 || seq < lowest:
+			lowest = seq
+		}
+	}
+	if lowest == 0 {
+		st.AckFloor = st.Delivered
+	} else if p := st.Pending[lowest]; p != nil && p.Sequence > 0 {
+		st.AckFloor = server.SequencePair{Consumer: p.Sequence - 1, Stream: lowest - 1}
+	}
 	return nil
 }
-func (c *consumerStore) RemoveRedeliveredBelow(seq uint64) {}
+
+func (c *consumerStore) RemoveRedeliveredBelow(seq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	maps.DeleteFunc(c.state.Redelivered, func(s, _ uint64) bool { return s < seq })
+}
 func (c *consumerStore) GetConfig() *server.ConsumerConfig {
 	c.mu.Lock()
 	defer c.mu.Unlock()

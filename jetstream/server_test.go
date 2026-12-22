@@ -2,6 +2,7 @@ package jetstream
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -19,30 +20,15 @@ func TestRegisterServesStream(t *testing.T) {
 		t.Fatalf("Register() error = %v", err)
 	}
 
-	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoSigs: true})
-	if err != nil {
-		t.Fatalf("server.NewServer() error = %v", err)
-	}
-	srv.Start()
-	defer srv.Shutdown()
-	if !srv.ReadyForConnections(5 * time.Second) {
-		t.Fatal("server not ready")
-	}
+	srv := runTestServer(t)
 	nc, err := nats.Connect(srv.ClientURL())
 	if err != nil {
 		t.Fatalf("nats.Connect() error = %v", err)
 	}
 	defer nc.Close()
 
-	msg, err := nc.Request("$JS.API.STREAM.CREATE.TEST", []byte(`{"name":"TEST","subjects":["foo.>"],"storage":"scree"}`), 5*time.Second)
-	if err != nil {
+	if err := createStream(t, nc, "TEST", `{"name":"TEST","subjects":["foo.>"],"storage":"scree"}`); err != nil {
 		t.Fatalf("stream create error = %v", err)
-	}
-	var created struct {
-		Error *struct{ Description string } `json:"error"`
-	}
-	if err := json.Unmarshal(msg.Data, &created); err != nil || created.Error != nil {
-		t.Fatalf("stream create = %s, %v", msg.Data, err)
 	}
 
 	js, err := nc.JetStream()
@@ -67,6 +53,40 @@ func TestRegisterServesStream(t *testing.T) {
 	if state := streamState(t, nc); state.Msgs != 1 || state.FirstSeq != 2 {
 		t.Fatalf("stream state after purge = %+v, want message 2", state)
 	}
+}
+
+// createStream creates a stream as a client does.
+func createStream(t *testing.T, nc *nats.Conn, name, config string) error {
+	t.Helper()
+	msg, err := nc.Request("$JS.API.STREAM.CREATE."+name, []byte(config), 5*time.Second)
+	if err != nil {
+		t.Fatalf("stream create request error = %v", err)
+	}
+	var created struct {
+		Error *struct{ Description string } `json:"error"`
+	}
+	if err := json.Unmarshal(msg.Data, &created); err != nil {
+		t.Fatalf("stream create = %s, %v", msg.Data, err)
+	}
+	if created.Error != nil {
+		return errors.New(created.Error.Description)
+	}
+	return nil
+}
+
+// runTestServer runs a server with JetStream until the end of the test.
+func runTestServer(t *testing.T) *server.Server {
+	t.Helper()
+	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoSigs: true})
+	if err != nil {
+		t.Fatalf("server.NewServer() error = %v", err)
+	}
+	srv.Start()
+	t.Cleanup(srv.Shutdown)
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("server not ready")
+	}
+	return srv
 }
 
 // streamState returns the state of stream TEST. The client cannot decode the

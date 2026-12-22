@@ -11,6 +11,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats-server/v2/server/gsl"
+	"github.com/nats-io/nats.go"
 
 	"src.kyanite.computer/scree"
 	"src.kyanite.computer/scree/blkdev"
@@ -403,5 +404,197 @@ func TestStreamStoreEraseMsg(t *testing.T) {
 		if bytes.Contains(buf, secret) {
 			t.Fatalf("block %d still holds the erased message", block)
 		}
+	}
+}
+
+// TestStreamStoreSequenceGap skips more sequences than a loop could count.
+func TestStreamStoreSequenceGap(t *testing.T) {
+	store := newTestStreamStore(t)
+	storeTestMsgs(t, store, "a", "b")
+	const gap = uint64(1) << 60
+	if err := store.SkipMsgs(3, gap); err != nil {
+		t.Fatalf("SkipMsgs() error = %v", err)
+	}
+	storeTestMsgs(t, store, "a")
+	const last = gap + 3
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		state := store.State()
+		if state.Msgs != 3 || state.LastSeq != last || uint64(state.NumDeleted) != min(gap, math.MaxInt) {
+			t.Errorf("State() = %d messages up to %d, %d deleted, want 3, %d, %d", state.Msgs, state.LastSeq, state.NumDeleted, last, gap)
+		}
+		if n := len(state.Deleted); n != maxDeleted || state.Deleted[0] != 3 || state.Deleted[n-1] != maxDeleted+2 {
+			t.Errorf("State().Deleted has %d sequences, want the first %d", n, maxDeleted)
+		}
+		if _, seq, err := store.LoadNextMsg("a", false, 2, nil); err != nil || seq != last {
+			t.Errorf("LoadNextMsg(2) = %d, %v, want %d, nil", seq, err, last)
+		}
+		if _, seq, err := store.LoadPrevMsg("b", false, last, nil); err != nil || seq != 2 {
+			t.Errorf("LoadPrevMsg(%d) = %d, %v, want 2, nil", last, seq, err)
+		}
+		if sm, err := store.LoadLastMsg("b", nil); err != nil || sm.Sequence() != 2 {
+			t.Errorf("LoadLastMsg(b) = %v, %v, want sequence 2", sm, err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the store counts through the gap")
+	}
+}
+
+func TestStreamStoreSkipPastLastSequence(t *testing.T) {
+	store := newTestStreamStore(t)
+	storeTestMsgs(t, store, "a", "b")
+	for _, num := range []uint64{math.MaxUint64 - 2, math.MaxUint64} {
+		if err := store.SkipMsgs(3, num); err == nil {
+			t.Fatalf("SkipMsgs(%d) that leaves no sequence error = nil", num)
+		}
+	}
+	if err := store.SkipMsgs(3, math.MaxUint64-3); err != nil {
+		t.Fatalf("SkipMsgs() that leaves one sequence error = %v", err)
+	}
+	if _, err := store.SkipMsg(0); err == nil {
+		t.Fatal("SkipMsg() of the highest sequence error = nil")
+	}
+	storeTestMsgs(t, store, "c")
+	if _, err := store.SkipMsg(0); err == nil {
+		t.Fatal("SkipMsg() after the highest sequence error = nil")
+	}
+	if state := store.State(); state.Msgs != 3 || state.LastSeq != math.MaxUint64 {
+		t.Fatalf("State() = %d messages up to %d, want 3 up to the highest", state.Msgs, state.LastSeq)
+	}
+}
+
+func TestStreamStoreClosedIsNotMissing(t *testing.T) {
+	store := newTestStreamStore(t)
+	storeTestMsgs(t, store, "a")
+	if _, err := store.LoadMsg(2, nil); !errors.Is(err, server.ErrStoreMsgNotFound) {
+		t.Fatalf("LoadMsg(2) error = %v, want %v", err, server.ErrStoreMsgNotFound)
+	}
+	if err := store.Stop(); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	calls := map[string]func() error{
+		"LoadMsg":       func() error { _, err := store.LoadMsg(1, nil); return err },
+		"LoadNextMsg":   func() error { _, _, err := store.LoadNextMsg("a", false, 1, nil); return err },
+		"LoadPrevMsg":   func() error { _, _, err := store.LoadPrevMsg("a", false, 1, nil); return err },
+		"LoadLastMsg":   func() error { _, err := store.LoadLastMsg("a", nil); return err },
+		"SubjectForSeq": func() error { _, err := store.SubjectForSeq(1); return err },
+		"RemoveMsg":     func() error { _, err := store.RemoveMsg(1); return err },
+		"StoreMsg":      func() error { _, _, err := store.StoreMsg("a", nil, nil, 0); return err },
+	}
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, server.ErrStoreClosed) {
+			t.Errorf("%s() of a closed store error = %v, want %v", name, err, server.ErrStoreClosed)
+		}
+	}
+}
+
+func TestStreamStoreRefusesTTL(t *testing.T) {
+	const storage = server.StorageType(1001)
+	called := false
+	err := Register(storage, "scree-ttl", func(server.StreamStoreConfig) (Options, error) {
+		called = true
+		return Options{}, errors.New("unexpected")
+	})
+	if err != nil {
+		t.Fatalf("Register() error = %v", err)
+	}
+	cfg := &server.StreamConfig{Name: "TTL", AllowMsgTTL: true}
+	if err := newTestStreamStore(t).UpdateConfig(cfg); err == nil {
+		t.Fatal("UpdateConfig() with TTL error = nil")
+	}
+	nc, err := nats.Connect(runTestServer(t).ClientURL())
+	if err != nil {
+		t.Fatalf("nats.Connect() error = %v", err)
+	}
+	defer nc.Close()
+	err = createStream(t, nc, "TTL", `{"name":"TTL","subjects":["ttl"],"storage":"scree-ttl","allow_msg_ttl":true}`)
+	if err == nil {
+		t.Fatal("stream create with TTL error = nil")
+	}
+	if called {
+		t.Fatal("the provider was asked for a device, which it may format")
+	}
+}
+
+func TestStreamStoreFastStateDoesNotCopy(t *testing.T) {
+	store := newTestStreamStore(t)
+	for range 40 {
+		if _, _, err := store.StoreMsg("a", []byte("h"), []byte("payload"), 0); err != nil {
+			t.Fatalf("StoreMsg() error = %v", err)
+		}
+	}
+	var st server.StreamState
+	if n := testing.AllocsPerRun(10, func() { store.FastState(&st) }); n >= 40 {
+		t.Fatalf("FastState() of 40 messages allocates %v times", n)
+	}
+}
+
+func TestConsumerAckFloor(t *testing.T) {
+	type ack struct {
+		seq      uint64
+		explicit bool
+		floor    uint64
+	}
+	tests := []struct {
+		name   string
+		policy server.AckPolicy
+		acks   []ack
+	}{
+		{name: "explicit, out of order", policy: server.AckExplicit, acks: []ack{{seq: 3, floor: 0}, {seq: 1, floor: 1}, {seq: 2, floor: 3}, {seq: 4, floor: 4}}},
+		{name: "all", policy: server.AckAll, acks: []ack{{seq: 3, floor: 3}, {seq: 4, floor: 4}}},
+		{name: "all, deleted message", policy: server.AckAll, acks: []ack{{seq: 3, explicit: true, floor: 0}, {seq: 2, floor: 3}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cs, err := newTestStreamStore(t).ConsumerStore("c", time.Now(), &server.ConsumerConfig{AckPolicy: tt.policy})
+			if err != nil {
+				t.Fatalf("ConsumerStore() error = %v", err)
+			}
+			for seq := uint64(1); seq <= 4; seq++ {
+				if err := cs.UpdateDelivered(seq, seq, 1, 1); err != nil {
+					t.Fatalf("UpdateDelivered(%d) error = %v", seq, err)
+				}
+			}
+			for _, a := range tt.acks {
+				if err := cs.UpdateAcks(a.seq, a.seq, a.explicit); err != nil {
+					t.Fatalf("UpdateAcks(%d) error = %v", a.seq, err)
+				}
+				state, err := cs.State()
+				if err != nil {
+					t.Fatalf("State() error = %v", err)
+				}
+				if state.AckFloor.Stream != a.floor || state.AckFloor.Consumer != a.floor {
+					t.Fatalf("ack floor after %d = %+v, want %d", a.seq, state.AckFloor, a.floor)
+				}
+			}
+		})
+	}
+}
+
+func TestConsumerRedelivery(t *testing.T) {
+	cs, err := newTestStreamStore(t).ConsumerStore("c", time.Now(), &server.ConsumerConfig{AckPolicy: server.AckExplicit, MaxDeliver: 2})
+	if err != nil {
+		t.Fatalf("ConsumerStore() error = %v", err)
+	}
+	// Message 1 is delivered twice and again past the limit, message 2 once.
+	for i, d := range []struct{ sseq, dc uint64 }{{1, 1}, {1, 2}, {2, 1}, {1, 3}} {
+		if err := cs.UpdateDelivered(uint64(i+1), d.sseq, d.dc, 1); err != nil {
+			t.Fatalf("UpdateDelivered(%+v) error = %v", d, err)
+		}
+	}
+	state, err := cs.State()
+	if err != nil {
+		t.Fatalf("State() error = %v", err)
+	}
+	if len(state.Pending) != 1 || state.Pending[2] == nil || state.Redelivered[1] != 2 {
+		t.Fatalf("State() = %+v, want message 2 pending and 1 redelivered twice", state)
+	}
+	cs.RemoveRedeliveredBelow(2)
+	if state, _ := cs.State(); len(state.Redelivered) != 0 {
+		t.Fatalf("Redelivered = %v after RemoveRedeliveredBelow(2), want none", state.Redelivered)
 	}
 }

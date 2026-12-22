@@ -117,6 +117,24 @@ func (s *Store) LoadEntryBySubject(ns NamespaceID, subject string, subjectSeq ui
 	return nil, ErrNotFound
 }
 
+// WalkEntries calls fn with the entries of a namespace whose sequences are
+// from first to last, in order or, if backward, in reverse, until fn returns
+// false. Unlike LoadEntry it does not copy: fn must not change the Header and
+// Payload of an entry. The store is locked meanwhile, so fn must not call it.
+func (s *Store) WalkEntries(ns NamespaceID, first, last uint64, backward bool, fn func(StoredEntry) bool) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	for entry := range s.logs[ns].between(first, last, backward) {
+		if !fn(entry) {
+			return nil
+		}
+	}
+	return nil
+}
+
 // FirstSequence returns the lowest live sequence in a namespace.
 func (s *Store) FirstSequence(ns NamespaceID) (uint64, error) {
 	s.mu.RLock()
