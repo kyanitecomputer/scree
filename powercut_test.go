@@ -187,9 +187,6 @@ func setLast(sp *modelSpace, seq uint64) {
 	sp.last = seq
 }
 
-// maxDumpSequence bounds how far dump walks the sequences of a namespace.
-const maxDumpSequence = 1 << 12
-
 // dump reads the content of a store into a model.
 func dump(t testing.TB, s *Store) *model {
 	t.Helper()
@@ -204,11 +201,12 @@ func dump(t testing.TB, s *Store) *model {
 		if last, err := s.LastSequence(ns.ID); err == nil {
 			sp.last = last
 		}
-		if sp.last > maxDumpSequence {
-			t.Skip("sequences too sparse to read one by one")
-		}
-		for seq := uint64(1); seq <= sp.last; seq++ {
-			if e, err := s.LoadEntry(ns.ID, seq); err == nil {
+		if log := s.logs[ns.ID]; log != nil {
+			for seq := range log.entries {
+				e, err := s.LoadEntry(ns.ID, seq)
+				if err != nil {
+					t.Fatalf("LoadEntry(%d) error = %v", seq, err)
+				}
 				sp.entries[seq] = modelEntry{subject: e.Subject, payload: string(e.Payload)}
 			}
 		}

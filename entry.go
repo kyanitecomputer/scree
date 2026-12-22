@@ -293,6 +293,9 @@ func decodeEntryRecord(data []byte) (entryRecord, error) {
 	}
 	record := entryRecord{Namespace: NamespaceID(binary.LittleEndian.Uint64(data[0:]))}
 	record.Sequence = binary.LittleEndian.Uint64(data[8:])
+	if record.Sequence == 0 {
+		return entryRecord{}, fmt.Errorf("%w: entry with sequence 0", ErrCorrupt)
+	}
 	record.Timestamp = int64(binary.LittleEndian.Uint64(data[16:]))
 	subjectLen := uint64(binary.LittleEndian.Uint16(data[24:]))
 	headerLen := uint64(binary.LittleEndian.Uint32(data[26:]))

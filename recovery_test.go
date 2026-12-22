@@ -1,7 +1,9 @@
 package scree
 
 import (
+	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 
 	"src.kyanite.computer/scree/internal/testdev"
@@ -97,6 +99,16 @@ func FuzzReplay(f *testing.F) {
 	f.Add([]byte{byte(recordNamespaceCreate), 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 'a'})
 	f.Add([]byte{byte(recordEntryRemove), 3, 1, 2, 3, byte(recordSetLastSequence), 16})
 	f.Add([]byte{byte(recordNextNamespace), 8, 9, 0, 0, 0, 0, 0, 0, 0})
+	for _, seqs := range [][]uint64{{math.MaxUint64}, {5, 0, 7}} {
+		namespace := binary.LittleEndian.AppendUint64(nil, 1)
+		seed := append([]byte{byte(recordNamespaceCreate), 11}, append(namespace, 1, 0, 'a')...)
+		for _, seq := range seqs {
+			seed = append(seed, byte(recordEntry), entryHeaderSize)
+			seed = append(seed, encodeNamespaceSequence(1, seq)...)
+			seed = append(seed, make([]byte, entryHeaderSize-16)...)
+		}
+		f.Add(seed)
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, dev := testdev.New(t)
 		if err := Format(dev, FormatOptions{}); err != nil {

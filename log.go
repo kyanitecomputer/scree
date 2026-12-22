@@ -137,12 +137,15 @@ func (l *entryLog) ascending() iter.Seq[StoredEntry] {
 			return
 		}
 		if l.last-l.first <= 2*uint64(len(l.entries)) {
-			for cur := l.first; cur <= l.last; cur++ {
+			for cur := l.first; ; cur++ {
 				if entry, ok := l.entries[cur]; ok && !yield(entry) {
 					return
 				}
+				// last may be the highest uint64, which no loop counts past.
+				if cur >= l.last {
+					return
+				}
 			}
-			return
 		}
 		for _, cur := range slices.Sorted(maps.Keys(l.entries)) {
 			if !yield(l.entries[cur]) {

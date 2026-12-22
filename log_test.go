@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"time"
 )
 
 func newTestLog(seqs ...uint64) *entryLog {
@@ -63,5 +64,35 @@ func TestEntryLogNil(t *testing.T) {
 	l.remove(1)
 	if seqs := logSeqs(l); len(seqs) != 0 {
 		t.Fatalf("ascending() of nil log = %v, want none", seqs)
+	}
+}
+
+// TestEntryLogHighestSequence walks entries up to the highest sequence, which
+// a counter cannot pass.
+func TestEntryLogHighestSequence(t *testing.T) {
+	seqs := []uint64{math.MaxUint64 - 1, math.MaxUint64}
+	var got []uint64
+	for entry := range newTestLog(seqs...).ascending() {
+		got = append(got, entry.Sequence)
+		if len(got) > len(seqs) {
+			break
+		}
+	}
+	if !slices.Equal(got, seqs) {
+		t.Fatalf("ascending() = %v, want %v", got, seqs)
+	}
+
+	// Without an entry at the end the loop has nothing to stop it.
+	l := newTestLog(math.MaxUint64 - 1)
+	l.setLast(math.MaxUint64)
+	done := make(chan []uint64, 1)
+	go func() { done <- logSeqs(l) }()
+	select {
+	case got := <-done:
+		if !slices.Equal(got, seqs[:1]) {
+			t.Fatalf("ascending() = %v, want %v", got, seqs[:1])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ascending() does not end")
 	}
 }
