@@ -9,7 +9,7 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
 ## Current capabilities
 
 - Formats and mounts a Scree volume on a logical block device. `Mount` never formats: it reports `ErrNotFormatted` for blank flash and `ErrCorrupt` for a damaged volume, and the caller decides whether to call `Format`.
-- Stores redundant superblocks and master nodes, with fallback when a copy is damaged. A read error of a master node fails `Mount` instead, since the other node may name an older journal.
+- Stores redundant superblocks and master nodes, with fallback when a copy is damaged. A read error of a master node fails `Mount` instead, since the other node may name an older journal. A compaction writes both nodes, and the first write after a mount restores a copy that is missing or damaged, before anything else; `Verify` reports it until then.
 - Uses an append-only journal with CRC-protected records.
 - Replays journal state after remount, including after an interrupted append: previous entries remain readable, and the next write compacts the journal, which drops the torn unit.
 - Skips a damaged journal record and reports it in `Stats`.

@@ -288,22 +288,14 @@ func TestMountReportsReadErrors(t *testing.T) {
 // TestReadErrorDoesNotRestoreOldState reads a volume whose master nodes name
 // journals with different content while either of the nodes is unreadable.
 func TestReadErrorDoesNotRestoreOldState(t *testing.T) {
-	dev := newFormattedDevice(t, FormatOptions{})
-	store := mountOK(t, dev)
-	ns := createNamespace(t, store, "accounts")
-	for _, key := range []string{"admin", "former"} {
-		if err := store.PutMeta(ns, key, []byte("old password")); err != nil {
-			t.Fatalf("PutMeta(%s) error = %v", key, err)
-		}
-	}
-	if err := store.compact(1); err != nil {
-		t.Fatalf("compact() error = %v", err)
-	}
-	if err := store.PutMeta(ns, "admin", []byte("new password")); err != nil {
-		t.Fatalf("PutMeta() error = %v", err)
-	}
-	if err := store.DeleteMeta(ns, "former"); err != nil {
-		t.Fatalf("DeleteMeta() error = %v", err)
+	_, store, _ := changedVolume(t)
+	dev := store.dev
+	// Make the other master node name the journal before the compaction.
+	old := store.master
+	old.Sequence--
+	old.Region = 1 - old.Region
+	if err := writeMaster(dev, masterBlockA+masterBlockB-store.masterSlot, old); err != nil {
+		t.Fatalf("writeMaster() error = %v", err)
 	}
 	want := dump(t, store)
 	for block := range journalStart {
