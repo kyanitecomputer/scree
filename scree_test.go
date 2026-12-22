@@ -246,15 +246,80 @@ func (d failingReadDevice) ReadAt(block int, off int, dst []byte) error {
 }
 
 func TestMountReportsReadErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		erased []int
+		fail   []int
+		wantOK bool
+	}{
+		{name: "primary superblock", fail: []int{0}, wantOK: true},
+		{name: "both superblocks", fail: []int{0, 1}},
+		{name: "primary superblock, backup erased", erased: []int{1}, fail: []int{0}},
+		{name: "backup superblock, primary erased", erased: []int{0}, fail: []int{1}},
+		{name: "primary master", fail: []int{masterBlockA}},
+		{name: "backup master", fail: []int{masterBlockB}},
+		{name: "backup master, primary erased", erased: []int{masterBlockA}, fail: []int{masterBlockB}},
+		{name: "journal", fail: []int{journalStart}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := newFormattedDevice(t, FormatOptions{})
+			eraseBlocks(t, dev, tt.erased...)
+			fail := make(map[int]bool)
+			for _, block := range tt.fail {
+				fail[block] = true
+			}
+			_, err := Mount(failingReadDevice{dev, fail}, MountOptions{})
+			if tt.wantOK {
+				if err != nil {
+					t.Fatalf("Mount() error = %v", err)
+				}
+				return
+			}
+			// Either of the others would let a caller give up on the volume.
+			if !errors.Is(err, errTestIO) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNotFormatted) {
+				t.Fatalf("Mount() error = %v, want only %v", err, errTestIO)
+			}
+			mountOK(t, dev)
+		})
+	}
+}
+
+// TestReadErrorDoesNotRestoreOldState reads a volume whose master nodes name
+// journals with different content while either of the nodes is unreadable.
+func TestReadErrorDoesNotRestoreOldState(t *testing.T) {
 	dev := newFormattedDevice(t, FormatOptions{})
-	if _, err := Mount(failingReadDevice{dev, map[int]bool{0: true, 1: true}}, MountOptions{}); !errors.Is(err, errTestIO) {
-		t.Fatalf("Mount() with unreadable superblocks error = %v, want %v", err, errTestIO)
+	store := mountOK(t, dev)
+	ns := createNamespace(t, store, "accounts")
+	for _, key := range []string{"admin", "former"} {
+		if err := store.PutMeta(ns, key, []byte("old password")); err != nil {
+			t.Fatalf("PutMeta(%s) error = %v", key, err)
+		}
 	}
-	if _, err := Mount(failingReadDevice{dev, map[int]bool{2: true, 3: true}}, MountOptions{}); !errors.Is(err, errTestIO) {
-		t.Fatalf("Mount() with unreadable masters error = %v, want %v", err, errTestIO)
+	if err := store.compact(1); err != nil {
+		t.Fatalf("compact() error = %v", err)
 	}
-	if _, err := Mount(failingReadDevice{dev, map[int]bool{0: true, 2: true}}, MountOptions{}); err != nil {
-		t.Fatalf("Mount() with readable backups error = %v", err)
+	if err := store.PutMeta(ns, "admin", []byte("new password")); err != nil {
+		t.Fatalf("PutMeta() error = %v", err)
+	}
+	if err := store.DeleteMeta(ns, "former"); err != nil {
+		t.Fatalf("DeleteMeta() error = %v", err)
+	}
+	want := dump(t, store)
+	for block := range journalStart {
+		got, err := Mount(failingReadDevice{dev, map[int]bool{block: true}}, MountOptions{})
+		if err != nil {
+			if !errors.Is(err, errTestIO) {
+				t.Fatalf("Mount() with block %d unreadable error = %v, want %v", block, err, errTestIO)
+			}
+			continue
+		}
+		if state := dump(t, got); !state.sameContent(want) {
+			t.Fatalf("Mount() with block %d unreadable gave old content\ngot:%s\nwant:%s", block, state.describe(), want.describe())
+		}
+	}
+	if got := dump(t, mountOK(t, dev)); !got.sameContent(want) {
+		t.Fatalf("content differs after the read errors\ngot:%s\nwant:%s", got.describe(), want.describe())
 	}
 }
 

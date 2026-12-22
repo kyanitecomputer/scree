@@ -152,6 +152,8 @@ func readSuperblock(dev blkdev.BlockDevice, block int) (superblock, error) {
 	return sb, nil
 }
 
+// mountSuperblock returns the superblock. Both copies are the same from one
+// Format to the next, so the backup stands in for a primary of any error.
 func mountSuperblock(dev blkdev.BlockDevice) (superblock, error) {
 	sb, err := readSuperblock(dev, 0)
 	if err == nil {
@@ -163,6 +165,13 @@ func mountSuperblock(dev blkdev.BlockDevice) (superblock, error) {
 	}
 	if errors.Is(err, errErased) && errors.Is(backupErr, ErrCorrupt) {
 		return superblock{}, ErrNotFormatted
+	}
+	// A copy that could not be read may be valid, whatever the other holds.
+	if !errors.Is(err, ErrCorrupt) {
+		return superblock{}, fmt.Errorf("primary superblock: %w", err)
+	}
+	if !errors.Is(backupErr, ErrCorrupt) {
+		return superblock{}, fmt.Errorf("backup superblock: %w", backupErr)
 	}
 	return superblock{}, fmt.Errorf("primary superblock: %w; backup superblock: %w", err, backupErr)
 }
