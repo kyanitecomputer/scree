@@ -73,10 +73,18 @@ func readMaster(dev blkdev.BlockDevice, block int) (masterNode, error) {
 	}, nil
 }
 
-// mountMaster returns the current master node and the block it is in.
+// mountMaster returns the current master node and the block it is in. It uses
+// one node alone only if the other holds no valid one: a node that could not
+// be read may be the current one, and the other then names an old journal.
 func mountMaster(dev blkdev.BlockDevice) (masterNode, int, error) {
 	a, errA := readMaster(dev, masterBlockA)
+	if errA != nil && !errors.Is(errA, ErrCorrupt) {
+		return masterNode{}, 0, fmt.Errorf("primary master: %w", errA)
+	}
 	b, errB := readMaster(dev, masterBlockB)
+	if errB != nil && !errors.Is(errB, ErrCorrupt) {
+		return masterNode{}, 0, fmt.Errorf("backup master: %w", errB)
+	}
 	switch {
 	case errA == nil && errB == nil && b.Sequence > a.Sequence:
 		return b, masterBlockB, nil
