@@ -6,6 +6,7 @@ package scree
 import (
 	"encoding/binary"
 	"maps"
+	"runtime"
 	"slices"
 )
 
@@ -92,8 +93,13 @@ func (s *Store) compact(reserve int) error {
 		return ErrNoSpace
 	}
 	next := openJournal(s.dev, s.super, 1-int(s.master.Region))
-	if err := next.erase(); err != nil {
-		return err
+	blank := s.spareBlank
+	s.spareBlank = false
+	s.spareUses++
+	if !blank {
+		if err := next.erase(); err != nil {
+			return err
+		}
 	}
 	for _, record := range records {
 		if err := next.append(record); err != nil {
@@ -123,32 +129,126 @@ func (s *Store) compact(reserve int) error {
 // EraseDeleted erases from the flash what the store no longer holds, such as
 // deleted keys and replaced passwords. Without it a removed or replaced value
 // stays readable on the flash until the journal has compacted twice, which may
-// take months. It compacts the journal and then erases the region the journal
-// was in, and so erases both regions. That takes some tens of milliseconds
-// per erase block of NOR flash, more for large ones, and the store is locked meanwhile.
+// take months. It erases the unused region, compacts the journal into it and
+// erases the region the journal was in. That takes some tens of milliseconds
+// per erase block of NOR flash, more for large ones.
+//
+// The store stays usable meanwhile: other calls wait for an erase block, or for
+// the compaction, which erases both master nodes. Only if they compact
+// the journal three times during the erase of a region, they wait for a whole
+// one. What they remove may be left on the flash, for the next EraseDeleted.
+// Close ends it with ErrClosed after the current block.
 //
 // After an error or a loss of power old values may be left, and the caller has
 // to call it again.
 func (s *Store) EraseDeleted() error {
+	s.eraseMu.Lock()
+	defer s.eraseMu.Unlock()
+	if err := s.eraseSpare(); err != nil {
+		return err
+	}
+	if err := s.compactForErase(); err != nil {
+		return err
+	}
+	return s.eraseSpare()
+}
+
+func (s *Store) compactForErase() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.eraseAllowed(); err != nil {
+		return err
+	}
+	return s.compact(0)
+}
+
+func (s *Store) eraseAllowed() error {
 	if s.closed {
 		return ErrClosed
 	}
 	if s.readOnly {
 		return ErrReadOnly
 	}
-	if err := s.compact(0); err != nil {
+	return nil
+}
+
+// eraseSpareTries is how often eraseSpare lets the compactions of others get in
+// its way before it keeps them out.
+const eraseSpareTries = 3
+
+// eraseSpare erases the region the journal is not in, one block at a time with
+// the store unlocked in between. Nothing reads that region: after a loss of
+// power the next compaction erases it again. If one uses the region meanwhile,
+// eraseSpare starts over. s.eraseMu must be held.
+func (s *Store) eraseSpare() error {
+	for range eraseSpareTries {
+		if done, err := s.eraseSpareInSteps(); done || err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.super.regionBlocks() {
+		if err := s.eraseSpareBlock(i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// eraseSpareInSteps reports whether it erased the whole region.
+func (s *Store) eraseSpareInSteps() (done bool, err error) {
+	var uses uint64
+	for i := range s.super.regionBlocks() {
+		if ok, err := s.eraseSpareStep(i, &uses); !ok || err != nil {
+			return false, err
+		}
+		// On a single core the one who waits for the lock gets it only if it runs.
+		runtime.Gosched()
+	}
+	return true, nil
+}
+
+// eraseSpareStep erases block i with the store locked. It reports false if a
+// compaction used the region since block 0, for which it sets uses. The unlock
+// is deferred so that a panic of the flash driver does not leave a store that
+// blocks every call after the caller recovered.
+func (s *Store) eraseSpareStep(i int, uses *uint64) (ok bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i == 0 {
+		*uses = s.spareUses
+	}
+	if s.spareUses != *uses {
+		return false, nil
+	}
+	return true, s.eraseSpareBlock(i)
+}
+
+// eraseSpareBlock erases block i of the spare region. After the last one the
+// region is blank, provided the ones before were erased since a compaction last
+// used it. s.mu must be held.
+func (s *Store) eraseSpareBlock(i int) error {
+	if err := s.eraseAllowed(); err != nil {
 		return err
 	}
-	old := openJournal(s.dev, s.super, 1-int(s.master.Region))
-	if err := old.erase(); err != nil {
+	// After a failed commit the newest master node may name the spare region.
+	if err := s.restoreCopies(); err != nil {
 		return err
 	}
-	if err := old.checkErased(); err != nil {
+	s.spareBlank = false
+	spare := openJournal(s.dev, s.super, 1-int(s.master.Region))
+	if err := spare.eraseBlock(i); err != nil {
 		return err
 	}
-	return s.dev.Sync()
+	if i < spare.blocks-1 {
+		return nil
+	}
+	if err := s.dev.Sync(); err != nil {
+		return err
+	}
+	s.spareBlank = true
+	return nil
 }
 
 // snapshot returns the records that rebuild the live state: the namespaces,

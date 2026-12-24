@@ -9,13 +9,18 @@ import (
 
 // Store is a mounted Scree volume. Its methods may be called concurrently.
 type Store struct {
+	eraseMu    sync.Mutex // held by EraseDeleted, taken before mu
 	mu         sync.RWMutex
 	dev        blkdev.BlockDevice
 	super      superblock
 	master     masterNode
 	masterSlot int
 	// copied tells that both superblocks and both master nodes are current.
-	copied     bool
+	copied bool
+	// spareBlank tells that the region the journal is not in is erased.
+	spareBlank bool
+	// spareUses counts the compactions that began to use that region.
+	spareUses  uint64
 	journal    *journal
 	namespaces map[NamespaceID]string
 	nsByName   map[string]NamespaceID

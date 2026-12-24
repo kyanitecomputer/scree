@@ -15,7 +15,7 @@ Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
 - Skips a damaged journal record and reports it in `Stats`.
 - Reads back every program, since NOR flash can ignore one without an error, and fails the write if the flash does not hold it.
 - Compacts the journal when it is full: the live state is written into the second of two journal regions and the master node switches to it, so a power loss at any step leaves the old journal. A write that adds data leaves an eighth of the journal free, so that removing data still works on a full store, and a sixteenth more is never taken by live data, so that a compaction always frees that much.
-- Keeps removed and replaced values on the flash until the journal has compacted twice. `EraseDeleted` erases them at once, at the cost of erasing both journal regions; call it after removing a secret, and again if it did not return without an error.
+- Keeps removed and replaced values on the flash until the journal has compacted twice. `EraseDeleted` erases them at once, at the cost of erasing both journal regions, with the store usable in between; call it after removing a secret, and again if it did not return without an error.
 - Survives power loss at any program or erase step, also during `Format`: the power-cut tests cut every flash operation of a scenario at several points and check the remounted content against a model.
 - Supports NOR flash through `blkdev.NewNOR` and the `driver.NORFlash` interface.
 - Provides an in-memory NOR flash implementation for tests under `internal/testflash`.
