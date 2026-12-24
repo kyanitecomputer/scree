@@ -27,6 +27,9 @@ type journal struct {
 	// torn tells that the last unit before nextUnit holds no valid record, or
 	// that a failed write left a unit in an unknown state.
 	torn bool
+	// failed tells that the last append failed. Its record may be on the flash
+	// all the same, without the store knowing; after a mount it knows.
+	failed bool
 }
 
 // recordType identifies the kind of a journal record. The values are part of
@@ -100,10 +103,12 @@ func (j *journal) append(entry journalEntry) error {
 	copy(buf[journalOffsetData:], entry.Data)
 	binary.LittleEndian.PutUint32(buf[journalOffsetCRC:], journalCRC(buf, len(entry.Data)))
 	block, off := j.location(j.nextUnit)
+	// Stay set if the flash driver panics, which may be after the program.
+	j.torn, j.failed = true, true
 	got, err := programUnit(j.dev, block, off, buf)
 	// Also after a read back that is erased: it may have been the read that
 	// went wrong.
-	j.torn = err != nil
+	j.torn, j.failed = err != nil, err != nil
 	if err == nil || got != nil && !isErased(got, j.dev.EraseValue()) {
 		// The unit cannot be programmed again before the block is erased. One
 		// that is still erased is used again, as replay stops at the first.
