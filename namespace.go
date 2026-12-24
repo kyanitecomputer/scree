@@ -16,7 +16,8 @@ type NamespaceEntry struct {
 	Name string
 }
 
-// CreateNamespace creates a named namespace.
+// CreateNamespace creates a named namespace. It returns the one of that name if
+// there is one.
 func (s *Store) CreateNamespace(name string) (NamespaceID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -30,6 +31,14 @@ func (s *Store) CreateNamespace(name string) (NamespaceID, error) {
 		return 0, ErrInvalidArgument
 	}
 	if id, ok := s.nsByName[name]; ok {
+		if !s.journal.failed {
+			return id, nil
+		}
+		// After a failed delete the flash may no longer hold the namespace. A
+		// compaction writes it again, and fits where a new record may not.
+		if err := s.compact(0); err != nil {
+			return 0, err
+		}
 		return id, nil
 	}
 	id := s.nextNS

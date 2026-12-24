@@ -407,6 +407,21 @@ func TestStreamStoreEraseMsg(t *testing.T) {
 	}
 }
 
+// TestStreamStoreEraseMsgClosed closes the store before the erase, which the
+// server has to recognize.
+func TestStreamStoreEraseMsgClosed(t *testing.T) {
+	store := newTestStreamStore(t)
+	storeTestMsgs(t, store, "a")
+	store.RegisterStorageRemoveMsg(func(uint64) {
+		if err := store.Stop(); err != nil {
+			t.Errorf("Stop() error = %v", err)
+		}
+	})
+	if removed, err := store.EraseMsg(1); !removed || !errors.Is(err, server.ErrStoreClosed) {
+		t.Fatalf("EraseMsg() = %v, %v, want true, %v", removed, err, server.ErrStoreClosed)
+	}
+}
+
 // TestStreamStoreSequenceGap skips more sequences than a loop could count.
 func TestStreamStoreSequenceGap(t *testing.T) {
 	store := newTestStreamStore(t)

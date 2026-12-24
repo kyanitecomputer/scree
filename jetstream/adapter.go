@@ -318,7 +318,7 @@ func (s *streamStore) EraseMsg(seq uint64) (bool, error) {
 	if err != nil {
 		return removed, err
 	}
-	return removed, s.store.EraseDeleted()
+	return removed, storeErr(s.store.EraseDeleted())
 }
 
 // Purge removes all messages and returns how many it removed.
