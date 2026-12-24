@@ -65,14 +65,24 @@ func openJournal(dev blkdev.BlockDevice, sb superblock, region int) *journal {
 
 // erase erases the region, which empties the journal.
 func (j *journal) erase() error {
-	for block := j.start; block < j.start+j.blocks; block++ {
-		if err := j.dev.EraseBlock(block); err != nil {
+	for i := range j.blocks {
+		if err := j.dev.EraseBlock(j.start + i); err != nil {
 			return err
 		}
 	}
 	j.nextUnit = 0
 	j.torn = false
 	return nil
+}
+
+// eraseBlock erases block i of the region and reports ErrCorrupt if it is not
+// erased then.
+func (j *journal) eraseBlock(i int) error {
+	if err := j.dev.EraseBlock(j.start + i); err != nil {
+		return err
+	}
+	units := j.dev.BlockSize() / j.writeUnit
+	return j.checkErasedUnits(i*units, (i+1)*units)
 }
 
 func (j *journal) append(entry journalEntry) error {
@@ -145,8 +155,12 @@ func (j *journal) replay() (entries []journalEntry, bad int, err error) {
 // checkErased reports ErrCorrupt if a unit after the end of the journal is
 // programmed.
 func (j *journal) checkErased() error {
+	return j.checkErasedUnits(j.nextUnit, j.capacityUnits())
+}
+
+func (j *journal) checkErasedUnits(from, to int) error {
 	buf := make([]byte, j.writeUnit)
-	for unit := j.nextUnit; unit < j.capacityUnits(); unit++ {
+	for unit := from; unit < to; unit++ {
 		block, off := j.location(unit)
 		if err := j.dev.ReadAt(block, off, buf); err != nil {
 			return err
