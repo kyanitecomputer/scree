@@ -1,94 +1,86 @@
 # Scree
 
-Scree is an experimental Go flash filesystem/store aimed at backing NATS JetStream on bare-metal or embedded flash devices.
+A small storage engine for raw flash, in Go. It keeps keys and logs on a NOR chip without
+an operating system or a filesystem underneath, and survives losing power at any moment.
+[Cairn](https://github.com/kyanitecomputer/cairn) stores its settings and accounts in it.
 
-Part of the [Kyanite](https://github.com/kyanitecomputer) stack.
+> **Experimental.** The on-flash format still changes, and an older volume then has to be
+> formatted again.
 
-> **Status:** experimental — expect breaking changes.
+## Use it
 
-## Current capabilities
+```go
+dev, err := blkdev.NewNOR(flash) // your chip, as a driver.NORFlash
+if err != nil {
+	return err
+}
+store, err := scree.Mount(dev, scree.MountOptions{})
+if errors.Is(err, scree.ErrNotFormatted) {
+	// Mount never formats by itself. Call scree.Format, then mount again.
+}
+if err != nil {
+	return err
+}
+defer store.Close()
 
-- Formats and mounts a Scree volume on a logical block device. `Mount` never formats: it reports `ErrNotFormatted` for blank flash and `ErrCorrupt` for a damaged volume, and the caller decides whether to call `Format`.
-- Stores redundant superblocks and master nodes, with fallback when a copy is damaged. A read error of a master node fails `Mount` instead, since the other node may name an older journal. A compaction writes both nodes, and the first write after a mount restores a copy that is missing or damaged, before anything else; `Verify` reports it until then.
-- Uses an append-only journal with CRC-protected records.
-- Replays journal state after remount, including after an interrupted append: previous entries remain readable, and the next write compacts the journal, which drops the torn unit.
-- Skips a damaged journal record and reports it in `Stats`.
-- Reads back every program, since NOR flash can ignore one without an error, and fails the write if the flash does not hold it.
-- Compacts the journal when it is full: the live state is written into the second of two journal regions and the master node switches to it, so a power loss at any step leaves the old journal. A write that adds data leaves an eighth of the journal free, so that removing data still works on a full store, and a sixteenth more is never taken by live data, so that a compaction always frees that much.
-- Keeps removed and replaced values on the flash until the journal has compacted twice. `EraseDeleted` erases them at once, at the cost of erasing both journal regions, with the store usable in between; call it after removing a secret, and again if it did not return without an error.
-- Survives power loss at any program or erase step, also during `Format`: the power-cut tests cut every flash operation of a scenario at several points and check the remounted content against a model.
-- Supports NOR flash through `blkdev.NewNOR` and the `driver.NORFlash` interface.
-- Provides an in-memory NOR flash implementation for tests under `internal/testflash`.
-- Manages named namespaces:
-  - create, lookup, list, and delete namespaces
-  - persist namespace changes across remounts
-- Stores entries in namespaces:
-  - append subject/header/payload/timestamp records
-  - auto-assign monotonically increasing sequence numbers
-  - load by sequence
-  - load by subject occurrence
-  - report first and last sequence numbers
-- Supports retention operations:
-  - remove one entry
-  - purge a namespace
-  - purge entries up to a sequence
-  - set the last sequence, which skips sequences ahead or truncates the entries after it
-  - persist removals and purges across remounts
-- Stores namespace metadata with put/get/delete operations. Putting the value a key already has and deleting a missing key write nothing.
-- Supports read-only mounts that reject write operations.
-- Is safe for concurrent use; `Close` syncs the device and ends the store.
-- Verifies persistent metadata, reports journal units without a valid record, and optionally decodes every journal record.
-- Includes a preliminary NATS JetStream stream-store adapter that can store, skip, load (also by wildcard or sublist), remove, purge, compact, truncate, and report stream and per-subject state.
-
-## Not yet complete
-
-- Free-space accounting is static after format. Compaction erases a whole journal region in one call, which takes seconds on a large region of NOR flash.
-- The on-flash format is not stable until a tagged release. Volumes written by an older layout, such as the single journal region, are refused with `ErrUnsupportedFormat` and must be formatted again.
-- Entries currently live in the journal and are rebuilt into memory on mount.
-- The live state, with the space kept free, must fit in half of the journal area; writes return `ErrNoSpace` when it does not.
-- Authentication is not implemented yet: `Format` refuses `EnableAuth`, and `Mount` refuses volumes flagged as authenticated.
-- NAND support is defined at the driver interface level but does not have a block-device adapter yet.
-- The JetStream adapter is partial: it does not enforce stream limits (messages, bytes, age, per subject) or discard policies, refuses streams with per-message TTL, lists at most 65536 interior deletes in the stream state (the count is exact), consumer state stays in memory, the sourcing state of messages is not tracked, snapshots fail, encoded stream state and utilization are not reported, and subject queries walk the stream's entries. Each stream mounts its own device.
-
-## Packages
-
-- `scree`: core format, mount, namespace, entry, metadata, retention, verification, and recovery logic.
-- `blkdev`: logical block-device abstraction and NOR adapter.
-- `driver`: flash driver interfaces and geometry validation.
-- `jetstream`: NATS JetStream storage-provider adapter, in its own module so the core does not depend on NATS.
-- `internal/testflash`: in-memory flash devices used by tests.
-
-## Development
-
-Run the test suites of both modules with:
-
-```sh
-go test ./...
-(cd jetstream && go test ./...)
+ns, err := store.CreateNamespace("boot")
+if err != nil {
+	return err
+}
+if err := store.PutMeta(ns, "hostname", []byte("bmc-1")); err != nil { // a key
+	return err
+}
+_, err = store.Append(ns, &scree.Entry{Subject: "log", Payload: []byte("up")}) // a log entry
 ```
 
-The adapter needs `server.RegisterStreamStoreProvider`, which only the
-[kyanitecomputer/nats-server](https://github.com/kyanitecomputer/nats-server)
-fork has. `jetstream/go.mod` replaces `github.com/nats-io/nats-server/v2` with
-a commit of the fork; a module that imports the adapter needs the same
-`replace`, since Go ignores the replacements of dependencies. To build against
-a local checkout of the fork, use an uncommitted `go.work`:
+```sh
+go get src.kyanite.computer/scree
+```
+
+## What to expect
+
+- **Power loss is safe.** The tests cut the power at the program and erase steps of a
+  scenario and compare the remounted volume with a model.
+- **Damage is found.** Records have checksums, every write is read back, and `Verify`
+  checks a whole volume.
+- **Deleted is not erased.** Old values stay on the flash until the journal has been
+  compacted twice. Call `EraseDeleted` after removing a secret.
+- **Small data only.** Everything live must fit in half of the journal and is held in
+  memory while mounted.
+- **NOR only.** There is an interface for NAND, but no support yet. Encryption and
+  authentication don't exist yet either.
+
+[docs/status.md](docs/status.md) has the full list of what works and what is missing.
+
+## NATS JetStream
+
+`jetstream/` is a separate module that lets a NATS server keep its streams in Scree. It is
+incomplete: stream limits are not enforced, and consumer state stays in memory.
+
+It needs `server.RegisterStreamStoreProvider`, which only
+[our nats-server fork](https://github.com/kyanitecomputer/nats-server) has. Copy the `replace` line from
+`jetstream/go.mod` into your own `go.mod`, since Go ignores those of dependencies. To
+build against a local checkout of the fork, use an uncommitted `go.work`:
 
 ```sh
 go work init . ./jetstream
 go work edit -replace github.com/nats-io/nats-server/v2=../nats-server
 ```
 
+## Test it
+
+```sh
+go test ./...
+(cd jetstream && go test ./...)
+```
+
 ## Contributing
 
-See the org-wide [CONTRIBUTING guide](https://github.com/kyanitecomputer/.github/blob/main/CONTRIBUTING.md).
-Contributions are dual-licensed.
-
-## Security
-
-See the org-wide [SECURITY policy](https://github.com/kyanitecomputer/.github/blob/main/SECURITY.md).
+The [contributing guide](https://github.com/kyanitecomputer/.github/blob/main/CONTRIBUTING.md) applies to all Kyanite repositories.
+Working with an LLM? [AGENTS.md](AGENTS.md) is written for it, and
+[Using LLMs](https://github.com/kyanitecomputer/.github/blob/main/CONTRIBUTING.md#using-llms) has the
+rules. Please report vulnerabilities [in private](https://github.com/kyanitecomputer/.github/blob/main/SECURITY.md).
 
 ## License
 
-Dual-licensed under either of Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or
-MIT ([LICENSE-MIT](LICENSE-MIT)) at your option.
+[Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
